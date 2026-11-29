@@ -6,6 +6,7 @@
 #include "../../w32oop/w32use.hpp"
 #include "shellutil.hpp"
 #include "dbghlp.hpp"
+#include <unordered_set>
 
 #pragma comment(linker, "\"/manifestdependency:type='win32' \
 	name='Microsoft.Windows.Common-Controls' version='6.0.0.0' \
@@ -629,7 +630,7 @@ protected:
 		case IDM_ABOUT:
 			MessageBoxW(hwnd, std::format(L"Process Creation And Exit Monitor\n{} {}",
 				DoesUserUsesChinese() ? L"版本" : L"Version",
-				L"1.0.0").c_str(), text().c_str(), MB_ICONINFORMATION);
+				L"1.0.1").c_str(), text().c_str(), MB_ICONINFORMATION);
 			break;
 		case IDM_EXIT:
 			close();
@@ -716,41 +717,47 @@ protected:
 					catch (...) {}
 				}
 				if (ev.wParam == ID_32788 || ev.wParam == ID_32789) {
-					size_t fail = 0, skip = 0;
+					size_t fail = 0, skip = 0, size = 0;
 					std::vector<psinfo> result;
 					{
-						std::lock_guard<std::mutex> lock(itemsLock);
-						result.reserve(items.size());
-						for (size_t i = 0; i < items.size(); ) {
-							bool matched = false;
-							for (DWORD pid : opobj) {
-								if (items[i].dwProcessId == pid) { matched = true; break; }
-							}
-							if (matched) {
-								result.push_back(std::move(items[i]));
-								if (i != items.size() - 1)
-									items[i] = std::move(items.back());
-								items.pop_back();
-							}
-							else {
-								++i;
+						std::lock_guard lock(itemsLock);
+						size = items.size();
+						result.reserve(size);
+						for (const auto& item : items) {
+							for (auto& pid : opobj) {
+								if (item.dwProcessId == pid) {
+									result.push_back(item);
+									break;
+								}
 							}
 						}
 					}
+
+					std::unordered_set<DWORD> toRemove;
 					for (auto& i : result) {
 						if (i.hProcess) {
-							if (!TerminateProcess(i.hProcess, 1)) ++fail;
-							CloseHandle(i.hProcess);
+							if (TerminateProcess(i.hProcess, 1)) {
+								CloseHandle(i.hProcess);
+								toRemove.insert(i.dwProcessId);
+							}
+							else ++fail;
 						}
 						else ++skip;
 					}
-					size_t successCount = result.size() - fail - skip;
+					if (!toRemove.empty()) {
+						std::lock_guard lock(itemsLock);
+						std::erase_if(items, [&](const psinfo& it) {
+							return toRemove.contains(it.dwProcessId);
+						});
+					}
+
+					size_t successCount = size - fail - skip;
 					bool allOk = (fail == 0);
 					MessageBoxW(hwnd, std::format(L"{}{}{}{}{}{}{}", DoesUserUsesChinese() ? L"操作已完成，成功 " :
 						L"The operation has completed.\r\nSuccess: ", successCount, DoesUserUsesChinese() ?
 						L" 个，失败 " : L"\r\nFailure: ", fail, DoesUserUsesChinese() ? L" 个" : L"", skip ? (
-							std::format(L"{}{}{}", DoesUserUsesChinese() ? L"，另有 " : L"\r\nCannot terminate: ",
-								skip, DoesUserUsesChinese() ? L" 个不是由本应用程序创建，无法结束" :
+							std::format(L"{}{}{}", DoesUserUsesChinese() ? L"，另有 " : L"\r\nCannot kill: ",
+								skip, DoesUserUsesChinese() ? L" 个不是由本应用程序创建，无法杀死" :
 								L" (they are not created by me)")) : L"", DoesUserUsesChinese() ? L"。" : L""
 					).c_str(), DoesUserUsesChinese() ? L"操作" : L"Operation", allOk ? MB_ICONINFORMATION : 0x10);
 					break;
