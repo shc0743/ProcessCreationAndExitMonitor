@@ -31,6 +31,84 @@ static BOOL EnableDebugPrivilege() {
 	return TRUE;
 }
 
+namespace {
+	using NtQueryInformationProcess_t = NTSTATUS(NTAPI*)(
+		HANDLE,
+		ULONG,
+		PVOID,
+		ULONG,
+		PULONG
+		);
+
+	using NtSetInformationProcess_t = NTSTATUS(NTAPI*)(
+		HANDLE,
+		ULONG,
+		PVOID,
+		ULONG
+		);
+
+	constexpr ULONG ProcessDebugFlags = 0x1F;
+	constexpr ULONG PROCESS_DEBUG_INHERIT = 0x00000001;
+
+	NTSTATUS SetDebugInherit(HANDLE hProcess, bool inherit) {
+		static const auto NtQueryInformationProcess =
+			reinterpret_cast<NtQueryInformationProcess_t>(
+				GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
+					"NtQueryInformationProcess"));
+
+		static const auto NtSetInformationProcess =
+			reinterpret_cast<NtSetInformationProcess_t>(
+				GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
+					"NtSetInformationProcess"));
+
+		if (!NtQueryInformationProcess || !NtSetInformationProcess)
+			return static_cast<NTSTATUS>(0xC000007A);
+
+		ULONG flags = 0;
+		ULONG returned = 0;
+
+		NTSTATUS status = NtQueryInformationProcess(
+			hProcess,
+			ProcessDebugFlags,
+			&flags,
+			sizeof(flags),
+			&returned
+		);
+
+		if (status < 0)
+			return status;
+
+		if (inherit)
+			flags |= PROCESS_DEBUG_INHERIT;
+		else
+			flags &= ~PROCESS_DEBUG_INHERIT;
+
+		return NtSetInformationProcess(
+			hProcess,
+			ProcessDebugFlags,
+			&flags,
+			sizeof(flags)
+		);
+	}
+}
+
+static BOOL DebugActiveProcess2(
+	_In_ DWORD dwProcessId
+) {
+	if (!DebugActiveProcess(dwProcessId)) return FALSE;
+	HANDLE hProcess = OpenProcess(
+		PROCESS_QUERY_INFORMATION | PROCESS_SET_INFORMATION,
+		FALSE,
+		dwProcessId
+	);
+	NTSTATUS status = SetDebugInherit(hProcess, true);
+	CloseHandle(hProcess);
+	if (status < 0) {
+		return 2;
+	}
+	return TRUE;
+}
+
 static BOOL WaitForDebugEvent2(
 	_Out_ LPDEBUG_EVENT lpDebugEvent,
 	_In_ DWORD dwMilliseconds

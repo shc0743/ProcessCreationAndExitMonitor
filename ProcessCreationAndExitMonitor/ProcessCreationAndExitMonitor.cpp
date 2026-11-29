@@ -122,9 +122,6 @@ protected:
 	struct psinfo {
 		HANDLE hProcess;
 		DWORD dwProcessId;
-		~psinfo() {
-			if (hProcess) CloseHandle(hProcess);
-		}
 	};
 	std::vector<psinfo> items;
 	std::mutex itemsLock;
@@ -145,6 +142,7 @@ protected:
 			DWORD ExitCode;
 			DWORD ProcessId;
 			HANDLE ResumeAndCloseTheThreadAfterAttach;
+			BOOL KillIfFail;
 		} content;
 	};
 	std::deque<workdata> workQueue;
@@ -155,6 +153,7 @@ protected:
 	SimpleListView list_processes_under_control;
 	int dispmode = 0;
 	bool autoscroll = true;
+	std::atomic<bool> FailClosed = true;
 
 	std::vector<SimpleListView::Row> EventsList;
 	SRWLOCK EventsListLock;
@@ -302,11 +301,32 @@ protected:
 						// functions. Be sure to close the handle to the process image
 						// file with CloseHandle.
 
-						if (ev.u.CreateProcessInfo.hProcess) {
+						if (ev.u.CreateProcessInfo.hProcess) do {
 							DWORD pid = GetProcessId(ev.u.CreateProcessInfo.hProcess);
+							if (std::find(debugging.begin(), debugging.end(), pid) != debugging.end()) break;
 							addEvent(ev.dwProcessId, ev.dwThreadId, std::format(L"Created a process: PID {} File: {}",
 								pid, GetFilePathByHandle(ev.u.CreateProcessInfo.hFile)));
-						}
+							HANDLE copiedProcess = nullptr;
+							if (!DuplicateHandle(GetCurrentProcess(),
+								ev.u.CreateProcessInfo.hProcess,
+								GetCurrentProcess(),
+								&copiedProcess,
+								0, FALSE, DUPLICATE_SAME_ACCESS)) {
+								if (FailClosed) {
+									if (TerminateProcess(ev.u.CreateProcessInfo.hProcess, 0xc0000142)) addEvent(
+										ev.dwProcessId, ev.dwThreadId, L"Cannot duplicate handle. This process has"
+										L" been killed because fail-closed is on");
+									else addEvent(ev.dwProcessId, ev.dwThreadId, L"Warning: This process is out of control");
+								}
+								break;
+							}
+							{
+								std::lock_guard gg(itemsLock);
+								items.push_back(psinfo{ .hProcess = copiedProcess, .dwProcessId = pid });
+							}
+							debugging.push_back(pid);
+							post(MYWM_FULLUPDATE);
+						} while (0);
 						else {
 							addEvent(ev.dwProcessId, ev.dwThreadId, L"Process tried to create an process but failed");
 						}
@@ -332,6 +352,18 @@ protected:
 
 						addEvent(ev.dwProcessId, ev.dwThreadId, std::format(L"Process exited with code {}",
 							ev.u.ExitProcess.dwExitCode)); // TODO: if process killed cannot detect. should open&check
+						{
+							std::lock_guard gg(itemsLock);
+							std::erase_if(items, [&ev](const psinfo& item) {
+								if (item.dwProcessId == ev.dwProcessId) {
+									CloseHandle(item.hProcess);
+									return true;
+								}
+								return false;
+							});
+							std::erase(debugging, ev.dwProcessId);
+						}
+						post(MYWM_FULLUPDATE);
 						//dwContinueStatus = OnExitProcessDebugEvent(DebugEv);
 						break;
 
@@ -416,20 +448,31 @@ protected:
 						ExitProcess(i.content.ExitCode);
 						break;
 					case workdata::AttachToProcess:
-						if (!DebugActiveProcess(i.content.ProcessId)) {
+						if (!DebugActiveProcess2(i.content.ProcessId)) {
 							ErrorChecker err;
 							{
 								std::lock_guard gg(itemsLock);
 								std::erase_if(items, [&i](const psinfo& item) {
-									return item.dwProcessId == i.content.ProcessId;
+									if (item.dwProcessId == i.content.ProcessId) {
+										CloseHandle(item.hProcess);
+										return true;
+									}
+									return false;
 								});
-								post(MYWM_FULLUPDATE, 0, 0);
+								post(MYWM_FULLUPDATE);
 							}
 							showMsgAsync(hwnd, err.message().c_str(), L"Cannot Attach To Process", MB_ICONERROR);
+							if (i.content.ResumeAndCloseTheThreadAfterAttach) {
+#pragma warning(push)
+#pragma warning(disable: 6258)
+								if (i.content.KillIfFail) TerminateThread(i.content.ResumeAndCloseTheThreadAfterAttach, 1);
+#pragma warning(pop)
+								CloseHandle(i.content.ResumeAndCloseTheThreadAfterAttach);
+							}
 						}
 						else {
 							debugging.push_back(i.content.ProcessId);
-							addEvent(i.content.ProcessId, 0, L"Attached to process");
+							addEvent(i.content.ProcessId, INFINITE, L"Attached to process");
 							if (i.content.ResumeAndCloseTheThreadAfterAttach) {
 								ResumeThread(i.content.ResumeAndCloseTheThreadAfterAttach);
 								CloseHandle(i.content.ResumeAndCloseTheThreadAfterAttach);
@@ -445,19 +488,23 @@ protected:
 						else {
 							if (i.type == workdata::ForceDetachKillProcess) try { std::thread([] (DWORD pid) {
 								DebugSetProcessKillOnExit(TRUE);
-								DebugActiveProcess(pid);
+								DebugActiveProcess2(pid);
 							}, i.content.ProcessId).join(); }
 							catch (...) {}
 							{
 								std::lock_guard gg(itemsLock);
 								std::erase_if(items, [&i](const psinfo& item) {
-									return item.dwProcessId == i.content.ProcessId;
+									if (item.dwProcessId == i.content.ProcessId) {
+										CloseHandle(item.hProcess);
+										return true;
+									}
+									return false;
 								});
 								std::erase(debugging, i.content.ProcessId);
 							}
-							addEvent(i.content.ProcessId, 0, (i.type == workdata::ForceDetachKillProcess) ?
+							addEvent(i.content.ProcessId, INFINITE, (i.type == workdata::ForceDetachKillProcess) ?
 								L"Force detached and killed process" : L"Detached from process");
-							post(MYWM_FULLUPDATE, 0, 0);
+							post(MYWM_FULLUPDATE);
 						}
 						break;
 
@@ -479,6 +526,34 @@ protected:
 			if (!menu1) return;
 			TrackPopupMenu(menu1, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON, ev.realPos.x, ev.realPos.y, 0, hwnd, NULL);
 		});
+
+		register_hot_key(true, false, false, 'W', [this](HotKeyProcData& ev) {
+			ev.preventDefault();
+			close();
+		}, HotKeyOptions::Windowed);
+		register_hot_key(true, false, false, 'X', [this](HotKeyProcData& ev) {
+			ev.preventDefault();
+			clearEvent();
+		}, HotKeyOptions::Windowed);
+		register_hot_key(true, false, false, '1', [this](HotKeyProcData& ev) {
+			ev.preventDefault();
+			dispmode = 0;
+			updateInfo();
+			updateMenuCheck();
+			doLayout();
+		}, HotKeyOptions::Windowed);
+		register_hot_key(true, false, false, '2', [this](HotKeyProcData& ev) {
+			ev.preventDefault();
+			dispmode = 1;
+			updateInfo();
+			updateMenuCheck();
+			doLayout();
+		}, HotKeyOptions::Windowed);
+		register_hot_key(false, true, false, 'T', [this](HotKeyProcData& ev) {
+			ev.preventDefault();
+			set_topmost(!(get_extended_style()& WS_EX_TOPMOST));
+			updateMenuCheck();
+		}, HotKeyOptions::Windowed);
 
 		updateMenuCheck();
 	}
@@ -504,7 +579,9 @@ protected:
 
 	void addEvent(DWORD pid, DWORD tid, std::wstring message) {
 		w32oop::util::SRWLockGuard gg(&EventsListLock, w32oop::util::SRWLockGuard::Exclusive);
-		EventsList.push_back(SimpleListView::Row{ .cells = {std::to_wstring(pid),std::to_wstring(tid),message} });
+		EventsList.push_back(SimpleListView::Row{ .cells = {
+			pid == INFINITE ? L"" : std::to_wstring(pid),
+			tid == INFINITE ? L"" : std::to_wstring(tid), message}});
 
 		post(MYWM_INFOUPDATE);
 	}
@@ -537,6 +614,7 @@ protected:
 	void updateMenuCheck() {
 		HMENU menu = GetMenu(hwnd);
 		CheckMenuItem(menu, ID_32790, MF_BYCOMMAND | (autoscroll ? MF_CHECKED : MF_UNCHECKED));
+		CheckMenuItem(menu, ID_32792, MF_BYCOMMAND | ((get_extended_style() & WS_EX_TOPMOST) ? MF_CHECKED : MF_UNCHECKED));
 		CheckMenuRadioItem(menu, ID_32785, ID_32786, (dispmode == 0 ? ID_32785 : 
 			(dispmode == 1 ? ID_32786 : 0)), MF_BYCOMMAND);
 	}
@@ -563,6 +641,11 @@ protected:
 		case ID_32773:
 			post(MYWM_ATTACH_PROCESS, 0, 0);
 			break;
+		case ID_32782:
+		case ID_32783:
+		case ID_32784:
+			MessageBoxW(hwnd, L"Not implemented", 0, 0x10);
+			break;
 		case ID_32785:
 			dispmode = 0;
 			updateInfo();
@@ -581,6 +664,10 @@ protected:
 			break;
 		case ID_32791:
 			clearEvent();
+			break;
+		case ID_32792:
+			set_topmost(!(get_extended_style() & WS_EX_TOPMOST));
+			updateMenuCheck();
 			break;
 		case ID_32781:
 			if (confirm(DoesUserUsesChinese() ? L"是否确定新建应用程序的实例？" : L"Are you sure "
@@ -634,18 +721,26 @@ protected:
 					{
 						std::lock_guard<std::mutex> lock(itemsLock);
 						result.reserve(items.size());
-						for (const auto& item : items) {
+						for (size_t i = 0; i < items.size(); ) {
+							bool matched = false;
 							for (DWORD pid : opobj) {
-								if (item.dwProcessId == pid) {
-									result.push_back(item);
-									break;
-								}
+								if (items[i].dwProcessId == pid) { matched = true; break; }
+							}
+							if (matched) {
+								result.push_back(std::move(items[i]));
+								if (i != items.size() - 1)
+									items[i] = std::move(items.back());
+								items.pop_back();
+							}
+							else {
+								++i;
 							}
 						}
 					}
 					for (auto& i : result) {
 						if (i.hProcess) {
 							if (!TerminateProcess(i.hProcess, 1)) ++fail;
+							CloseHandle(i.hProcess);
 						}
 						else ++skip;
 					}
@@ -760,6 +855,7 @@ protected:
 		work.type = work.AttachToProcess;
 		work.content.ProcessId = pi.dwProcessId;
 		work.content.ResumeAndCloseTheThreadAfterAttach = pi.hThread;
+		work.content.KillIfFail = TRUE;
 		insertWork(work);
 		doLayout();
 	}
