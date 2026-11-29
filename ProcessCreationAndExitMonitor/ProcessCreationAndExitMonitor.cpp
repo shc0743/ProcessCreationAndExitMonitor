@@ -1,0 +1,808 @@
+﻿// ProcessCreationAndExitMonitor.cpp : 定义应用程序的入口点。
+//
+
+#include "framework.h"
+#include "ProcessCreationAndExitMonitor.h"
+#include "../../w32oop/w32use.hpp"
+#include "shellutil.hpp"
+#include "dbghlp.hpp"
+
+#pragma comment(linker, "\"/manifestdependency:type='win32' \
+	name='Microsoft.Windows.Common-Controls' version='6.0.0.0' \
+	processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+#pragma comment(lib, "comctl32.lib")
+
+static bool DoesUserUsesChinese() {
+	static auto langID = PRIMARYLANGID(GetUserDefaultUILanguage());
+#pragma warning(push)
+#pragma warning(disable: 6287)
+	return langID == LANG_CHINESE ||
+		langID == LANG_CHINESE_SIMPLIFIED ||
+		langID == LANG_CHINESE_TRADITIONAL;
+#pragma warning(pop)
+}
+
+static std::wstring GetFilePathByHandle(HANDLE hFile, DWORD dwFlags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS) {
+	if (hFile == INVALID_HANDLE_VALUE) return {};
+
+	DWORD needed = GetFinalPathNameByHandleW(hFile, nullptr, 0, dwFlags);
+	if (needed == 0) return {};
+
+	std::wstring path(needed, L'\0');
+	DWORD ret = GetFinalPathNameByHandleW(hFile, path.data(), needed, dwFlags);
+	if (ret == 0 || ret >= needed) return {};
+
+	path.resize(ret);
+	return path;
+}
+
+
+// app internal
+constexpr UINT MYWM_CONFIRM_EXIT = WM_USER + 0x100 + 0x1;
+// app cross
+constexpr UINT MYWM_FULLUPDATE = WM_USER + 0x200 + 0x1;
+constexpr UINT MYWM_INFOUPDATE = WM_USER + 0x200 + 0x2;
+constexpr UINT MYWM_CREATE_PROCESS = WM_USER + 0x200 + 0x3;
+constexpr UINT MYWM_ATTACH_PROCESS = WM_USER + 0x200 + 0x4;
+
+
+class ProcessCreationAndExitMonitor_MainWindow;
+class ProcessCreationAndExitMonitor_EmptyPlaceholder : public Window {
+public:
+	ProcessCreationAndExitMonitor_EmptyPlaceholder() : Window(L"", 640, 480, 0, 0, WS_OVERLAPPED) {}
+
+protected:
+	LinearLayout layout1;
+	ConstraintLayout layout;
+
+	void setup_event_handlers() override {
+		setLayoutManager(&layout1);
+	}
+
+	COLORREF get_window_background_color() override {
+		return RgbColor("#f0f0f0");
+	}
+
+	Static text1;
+	Button button2, button3;
+
+	friend class ProcessCreationAndExitMonitor_MainWindow;
+
+	void onCreated() override {
+		layout1.orientation(LinearLayout::Orientation::Vertical);
+		layout1.define(layout).margin(10).gravityCenter();
+		
+		text1.set_parent(hwnd);
+		text1.create(L"No process has been attached", 300, 1, 0, 0, text1.STYLE | SS_CENTER | SS_CENTERIMAGE);
+		layout.define(text1)
+			.constraintStart_toStartOf(nullptr).constraintTop_toTopOf(nullptr).constraintEnd_toEndOf(nullptr)
+			.width(layout.WRAP_CONTENT).height(30);
+
+		button2.set_parent(hwnd);
+		button2.create(L"Create new process", 300, 1);
+		layout.define(button2)
+			.constraintStart_toStartOf(nullptr).constraintTop_toBottomOf(text1).constraintEnd_toEndOf(nullptr)
+			.width(layout.WRAP_CONTENT).height(30).marginTop(10);
+
+		button3.set_parent(hwnd);
+		button3.create(L"Attach to an existing process", 300, 1);
+		layout.define(button3)
+			.constraintStart_toStartOf(nullptr).constraintTop_toBottomOf(button2).constraintEnd_toEndOf(nullptr)
+			.width(layout.WRAP_CONTENT).height(30).marginTop(10);
+
+		if (DoesUserUsesChinese()) {
+			text1.text(L"未附加任何进程");
+			button2.text(L"创建新的进程");
+			button3.text(L"附加到现有的进程");
+		}
+
+		button2.onClick([this](EventData&) {
+			PostMessageW(GetParent(hwnd), MYWM_CREATE_PROCESS, 0, 0);
+		});
+
+		button3.onClick([this](EventData&) {
+			PostMessageW(GetParent(hwnd), MYWM_ATTACH_PROCESS, 0, 0);
+		});
+	}
+};
+
+
+class ProcessCreationAndExitMonitor_MainWindow : public Window {
+public:
+	ProcessCreationAndExitMonitor_MainWindow() : Window(L"Process Creation And Exit Monitor", 
+		640, 480, 0, 0, WS_OVERLAPPEDWINDOW, WS_EX_CONTROLPARENT) {
+		InitializeSRWLock(&EventsListLock);
+	}
+
+	HICON get_window_icon() override {
+		return LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDI_PROCESSCREATIONANDEXITMONITOR));
+	}
+
+protected:
+	struct psinfo {
+		HANDLE hProcess;
+		DWORD dwProcessId;
+		~psinfo() {
+			if (hProcess) CloseHandle(hProcess);
+		}
+	};
+	std::vector<psinfo> items;
+	std::mutex itemsLock;
+	
+	EventObject stopEvent;
+	EventObject workEvent;
+	std::thread worker;
+
+	struct workdata {
+		enum WorkType {
+			Unknown,
+			ExitProcess,
+			AttachToProcess,
+			DetachFromProcess,
+			ForceDetachKillProcess,
+		} type;
+		struct {
+			DWORD ExitCode;
+			DWORD ProcessId;
+			HANDLE ResumeAndCloseTheThreadAfterAttach;
+		} content;
+	};
+	std::deque<workdata> workQueue;
+	std::mutex workQueueLock;
+
+	ProcessCreationAndExitMonitor_EmptyPlaceholder placeholder_panel;
+	SimpleListView list;
+	SimpleListView list_processes_under_control;
+	int dispmode = 0;
+	bool autoscroll = true;
+
+	std::vector<SimpleListView::Row> EventsList;
+	SRWLOCK EventsListLock;
+
+	void setup_event_handlers() override {
+		WINDOW_add_handler(WM_MENU_CHECKED, onCommand);
+		WINDOW_add_handler(WM_WINDOWPOSCHANGED, [this](EventData&) { doLayout(); });
+		WINDOW_add_handler(WM_CLOSE, onAttemptClose);
+		WINDOW_add_handler(WM_QUERYENDSESSION, [this](EventData&) { destroy(); });
+		WINDOW_add_handler(MYWM_CONFIRM_EXIT, onConfirmExit);
+		WINDOW_add_handler(MYWM_FULLUPDATE, [this](EventData&) { updateInfo(); doLayout(); update(); });
+		WINDOW_add_handler(MYWM_INFOUPDATE, [this](EventData&) { updateInfo(); });
+		WINDOW_add_handler(MYWM_CREATE_PROCESS, onMyCreateProcess);
+		WINDOW_add_handler(MYWM_ATTACH_PROCESS, onMyAttachProcess);
+	}
+
+	void onCreated() override {
+		SetMenu(hwnd, LoadMenuW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDC_PROCESSCREATIONANDEXITMONITOR)));
+		placeholder_panel.create();
+		append(placeholder_panel);
+		placeholder_panel.override_style(WS_CHILD);
+		list.set_parent(this);
+		list.create(L"", 1, 1);
+		list.set_columns({
+			{L"PID", 80},
+			{L"TID", 80},
+			{L"Event", 2000},
+		});
+		list.full_row_select(true);
+		list_processes_under_control.set_parent(this);
+		list_processes_under_control.create(L"", 1, 1);
+		list_processes_under_control.set_columns({
+			{L"PID", 80},
+			{L"Handle", 200},
+		});
+		list_processes_under_control.full_row_select(true);
+		update();
+
+		worker = std::thread([this] (const EventObject* stopEvent, EventObject* workEvent) {
+			SetThreadDescription(GetCurrentThread(), L"Worker Thread");
+			auto strBuffer = std::make_unique<uint8_t[]>(65538);
+			DEBUG_EVENT ev{};
+			HANDLE eventsToWait[10]{};
+			auto showMsgAsync = [](HWND hwnd2, std::wstring text, std::wstring title, UINT flags) {
+				struct metablock {
+					HWND hwnd;
+					UINT flags;
+					SIZE_T cbtext, cbtitle;
+				};
+				metablock m{};
+				m.hwnd = hwnd2;
+				m.flags = flags;
+				m.cbtext = text.size() * sizeof(WCHAR);
+				m.cbtitle = title.size() * sizeof(WCHAR);
+				LPBYTE mem = (LPBYTE)VirtualAlloc(0, SIZE_T(sizeof(m) + m.cbtext + m.cbtitle),
+					MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+				if (!mem) return;
+				memcpy(mem, &m, sizeof(m));
+				memcpy(mem + sizeof(m), text.data(), m.cbtext);
+				memcpy(mem + sizeof(m) + m.cbtext, title.data(), m.cbtitle);
+				try {
+					std::thread([](LPBYTE data) {
+						metablock* m = (metablock*)data;
+						std::wstring text(LPCWSTR(data + sizeof(metablock)), m->cbtext / sizeof(WCHAR));
+						std::wstring title(LPCWSTR(data + sizeof(metablock) + m->cbtext), m->cbtitle / sizeof(WCHAR));
+
+						MessageBoxW(m->hwnd, text.c_str(), title.c_str(), m->flags);
+
+						VirtualFree(data, 0, MEM_RELEASE);
+					}, mem).detach();
+				}
+				catch (...) {
+					VirtualFree(mem, 0, MEM_RELEASE);
+					throw;
+				}
+			};
+			std::vector<DWORD> debugging;
+			while (!stopEvent->signaled()) {
+				DWORD dwContinueStatus = DBG_CONTINUE; // exception continuation 
+				bool hasDebugEvent = false;
+				if (WaitForDebugEvent2(&ev, 1000)) {
+					hasDebugEvent = true;
+					// handle debug event
+					switch (ev.dwDebugEventCode) {
+					case EXCEPTION_DEBUG_EVENT:
+						// Process the exception code. When handling 
+						// exceptions, remember to set the continuation 
+						// status parameter (dwContinueStatus). This value 
+						// is used by the ContinueDebugEvent function. 
+
+						switch (ev.u.Exception.ExceptionRecord.ExceptionCode)
+						{
+						case EXCEPTION_BREAKPOINT:
+							// First chance: Display the current 
+							// instruction and register values. 
+							break;
+#if 0
+						case EXCEPTION_ACCESS_VIOLATION:
+							// First chance: Pass this on to the system. 
+							// Last chance: Display an appropriate error. 
+							break;
+
+						case EXCEPTION_DATATYPE_MISALIGNMENT:
+							// First chance: Pass this on to the system. 
+							// Last chance: Display an appropriate error. 
+							break;
+
+						case EXCEPTION_SINGLE_STEP:
+							// First chance: Update the display of the 
+							// current instruction and register values. 
+							break;
+
+						case DBG_CONTROL_C:
+							// First chance: Pass this on to the system. 
+							// Last chance: Display an appropriate error. 
+							break;
+#endif
+						default:
+							// Handle other exceptions. 
+							dwContinueStatus = DBG_EXCEPTION_NOT_HANDLED;
+							break;
+						}
+
+						break;
+
+					case CREATE_THREAD_DEBUG_EVENT:
+						// As needed, examine or change the thread's registers 
+						// with the GetThreadContext and SetThreadContext functions; 
+						// and suspend and resume thread execution with the 
+						// SuspendThread and ResumeThread functions. 
+
+						addEvent(ev.dwProcessId, ev.dwThreadId, std::format(L"Created a thread: TID {} at {}",
+							GetThreadId(ev.u.CreateThread.hThread), (LPVOID)ev.u.CreateThread.lpStartAddress));
+						//dwContinueStatus = OnCreateThreadDebugEvent(DebugEv);
+						//if (DebugEv->u.CreateThread.hThread) CloseHandle(DebugEv->u.CreateThread.hThread);
+						break;
+
+					case CREATE_PROCESS_DEBUG_EVENT:
+						// As needed, examine or change the registers of the
+						// process's initial thread with the GetThreadContext and
+						// SetThreadContext functions; read from and write to the
+						// process's virtual memory with the ReadProcessMemory and
+						// WriteProcessMemory functions; and suspend and resume
+						// thread execution with the SuspendThread and ResumeThread
+						// functions. Be sure to close the handle to the process image
+						// file with CloseHandle.
+
+						if (ev.u.CreateProcessInfo.hProcess) {
+							DWORD pid = GetProcessId(ev.u.CreateProcessInfo.hProcess);
+							addEvent(ev.dwProcessId, ev.dwThreadId, std::format(L"Created a process: PID {} File: {}",
+								pid, GetFilePathByHandle(ev.u.CreateProcessInfo.hFile)));
+						}
+						else {
+							addEvent(ev.dwProcessId, ev.dwThreadId, L"Process tried to create an process but failed");
+						}
+
+						//dwContinueStatus = OnCreateProcessDebugEvent(DebugEv);
+						if (ev.u.CreateProcessInfo.hFile) CloseHandle(ev.u.CreateProcessInfo.hFile);
+						//if (DebugEv->u.CreateProcessInfo.hProcess) CloseHandle(DebugEv->u.CreateProcessInfo.hProcess);
+						//if (DebugEv->u.CreateProcessInfo.hThread) CloseHandle(DebugEv->u.CreateProcessInfo.hThread);
+						break;
+
+					case EXIT_THREAD_DEBUG_EVENT:
+						// Display the thread's exit code. 
+
+						addEvent(ev.dwProcessId, ev.dwThreadId, std::format(L"Thread exited with code {}",
+							ev.u.ExitThread.dwExitCode));
+						//dwContinueStatus = OnExitThreadDebugEvent(DebugEv);
+						break;
+
+					case EXIT_PROCESS_DEBUG_EVENT:
+						// Display the process's exit code. 
+						// Important: This event might not be triggered, such as process being killed (not normal exit)
+						// so we must not depend on all this
+
+						addEvent(ev.dwProcessId, ev.dwThreadId, std::format(L"Process exited with code {}",
+							ev.u.ExitProcess.dwExitCode)); // TODO: if process killed cannot detect. should open&check
+						//dwContinueStatus = OnExitProcessDebugEvent(DebugEv);
+						break;
+
+					case LOAD_DLL_DEBUG_EVENT:
+						// Read the debugging information included in the newly 
+						// loaded DLL. Be sure to close the handle to the loaded DLL 
+						// with CloseHandle.
+
+						addEvent(ev.dwProcessId, ev.dwThreadId, std::format(L"Load DLL: {} File: {}",
+							(LPVOID)ev.u.LoadDll.lpBaseOfDll, GetFilePathByHandle(ev.u.LoadDll.hFile)));
+						//dwContinueStatus = OnLoadDllDebugEvent(DebugEv);
+						if (ev.u.LoadDll.hFile) CloseHandle(ev.u.LoadDll.hFile);
+						break;
+
+					case UNLOAD_DLL_DEBUG_EVENT:
+						// Display a message that the DLL has been unloaded. 
+
+						addEvent(ev.dwProcessId, ev.dwThreadId, std::format(L"Unload DLL: {}",
+							LPVOID(ev.u.UnloadDll.lpBaseOfDll)));
+						//dwContinueStatus = OnUnloadDllDebugEvent(DebugEv);
+						break;
+
+					case RIP_EVENT:
+						//dwContinueStatus = OnRipEvent(DebugEv);
+						addEvent(ev.dwProcessId, ev.dwThreadId, L"Debug event: RIP Event");
+						break;
+
+					case OUTPUT_DEBUG_STRING_EVENT:
+						// Display the output debugging string. 
+
+						//dwContinueStatus = OnOutputDebugStringEvent(DebugEv);
+						if (ev.u.DebugString.nDebugStringLength) {
+							ZeroMemory(strBuffer.get(), 65538);
+							HANDLE hProcess = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ,
+								FALSE, ev.dwProcessId);
+							if (hProcess) {
+								SIZE_T read = 0;
+								if (ReadProcessMemory(hProcess, ev.u.DebugString.lpDebugStringData, strBuffer.get(),
+									ev.u.DebugString.nDebugStringLength, &read)) {
+									using namespace std;
+									if (ev.u.DebugString.fUnicode) {
+										OutputDebugStringW((LPCWSTR)strBuffer.get());
+										addEvent(ev.dwProcessId, ev.dwThreadId, L"Debug string from process: "s +
+											(LPCWSTR)strBuffer.get());
+									}
+									else {
+										OutputDebugStringA((LPCSTR)strBuffer.get());
+										addEvent(ev.dwProcessId, ev.dwThreadId, L"Debug string from process: "s +
+											w32oop::util::str::converts::str_wstr((LPCSTR)strBuffer.get()));
+									}
+								}
+								CloseHandle(hProcess);
+							}
+						}
+						break;
+					}
+
+					ContinueDebugEvent(ev.dwProcessId,
+						ev.dwThreadId,
+						dwContinueStatus);
+				}
+				// wait for any event
+				eventsToWait[0] = stopEvent->get();
+				eventsToWait[1] = workEvent->get();
+				// if we has debug event, we only peek the external events so that debug events doesnt get stuck
+				if (WAIT_TIMEOUT == WaitForMultipleObjects(2, eventsToWait, FALSE, hasDebugEvent ? 0 : 1000))
+					continue;
+				// handle event
+				if (stopEvent->signaled()) break;
+				if (workEvent->signaled()) {
+					// drain work queue
+					decltype(workQueue) cache;
+					{
+						std::lock_guard gg(workQueueLock);
+						cache = workQueue;
+						workQueue.clear();
+						workEvent->reset();
+					}
+					// process work
+					for (auto& i : cache) switch (i.type) {
+					case workdata::ExitProcess:
+						ExitProcess(i.content.ExitCode);
+						break;
+					case workdata::AttachToProcess:
+						if (!DebugActiveProcess(i.content.ProcessId)) {
+							ErrorChecker err;
+							{
+								std::lock_guard gg(itemsLock);
+								std::erase_if(items, [&i](const psinfo& item) {
+									return item.dwProcessId == i.content.ProcessId;
+								});
+								post(MYWM_FULLUPDATE, 0, 0);
+							}
+							showMsgAsync(hwnd, err.message().c_str(), L"Cannot Attach To Process", MB_ICONERROR);
+						}
+						else {
+							debugging.push_back(i.content.ProcessId);
+							addEvent(i.content.ProcessId, 0, L"Attached to process");
+							if (i.content.ResumeAndCloseTheThreadAfterAttach) {
+								ResumeThread(i.content.ResumeAndCloseTheThreadAfterAttach);
+								CloseHandle(i.content.ResumeAndCloseTheThreadAfterAttach);
+							}
+						}
+						break;
+					case workdata::DetachFromProcess:
+					case workdata::ForceDetachKillProcess:
+						if (!DebugActiveProcessStop(i.content.ProcessId)) {
+							ErrorChecker err;
+							showMsgAsync(hwnd, err.message().c_str(), L"Cannot Detach From Process", MB_ICONERROR);
+						}
+						else {
+							if (i.type == workdata::ForceDetachKillProcess) try { std::thread([] (DWORD pid) {
+								DebugSetProcessKillOnExit(TRUE);
+								DebugActiveProcess(pid);
+							}, i.content.ProcessId).join(); }
+							catch (...) {}
+							{
+								std::lock_guard gg(itemsLock);
+								std::erase_if(items, [&i](const psinfo& item) {
+									return item.dwProcessId == i.content.ProcessId;
+								});
+								std::erase(debugging, i.content.ProcessId);
+							}
+							addEvent(i.content.ProcessId, 0, (i.type == workdata::ForceDetachKillProcess) ?
+								L"Force detached and killed process" : L"Detached from process");
+							post(MYWM_FULLUPDATE, 0, 0);
+						}
+						break;
+
+					default:
+						// unknown
+						break;
+					}
+				}
+			}
+			//MessageBoxW(0, L"died", 0, 0);
+			for (auto& i : debugging) {
+				DebugActiveProcessStop(i); // so that they will not be killed
+			}
+			debugging.clear();
+		}, &stopEvent, &workEvent);
+
+		list_processes_under_control.onContextMenu([this](SimpleListView::ContextMenuInfo ev) {
+			HMENU menu1 = GetSubMenu(GetMenu(hwnd), 1);
+			if (!menu1) return;
+			TrackPopupMenu(menu1, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON, ev.realPos.x, ev.realPos.y, 0, hwnd, NULL);
+		});
+
+		updateMenuCheck();
+	}
+
+	void onDestroy() override {
+		stopEvent.set();
+		if (worker.joinable()) worker.join();
+	}
+
+	void insertWork(const workdata& data) {
+		std::lock_guard gg(workQueueLock);
+		workQueue.push_back(data);
+		workEvent.set();
+	}
+
+	void addItem(const psinfo& info) {
+		{
+			std::lock_guard gg(itemsLock);
+			items.push_back(info);
+		}
+		updateInfo();
+	}
+
+	void addEvent(DWORD pid, DWORD tid, std::wstring message) {
+		w32oop::util::SRWLockGuard gg(&EventsListLock, w32oop::util::SRWLockGuard::Exclusive);
+		EventsList.push_back(SimpleListView::Row{ .cells = {std::to_wstring(pid),std::to_wstring(tid),message} });
+
+		post(MYWM_INFOUPDATE);
+	}
+
+	void clearEvent() {
+		w32oop::util::SRWLockGuard gg(&EventsListLock, w32oop::util::SRWLockGuard::Exclusive);
+		EventsList.clear();
+		post(MYWM_INFOUPDATE);
+	}
+
+	void updateInfo() {
+		// only update visible part
+		if (dispmode == 0) {
+			w32oop::util::SRWLockGuard gg(&EventsListLock, w32oop::util::SRWLockGuard::Shared);
+			list.set_rows(EventsList);
+			if (autoscroll && list.row_count()) list.ensure_visible(list.row_count() - 1);
+		}
+		if (dispmode == 1) {
+			std::vector<SimpleListView::Row> rows;
+			for (auto& i : items) {
+				rows.push_back(SimpleListView::Row{ .cells = {
+					std::to_wstring(i.dwProcessId),
+					std::to_wstring((UINT_PTR)i.hProcess),
+				}, .image = -1 });
+			}
+			list_processes_under_control.set_rows(rows);
+		}
+	}
+
+	void updateMenuCheck() {
+		HMENU menu = GetMenu(hwnd);
+		CheckMenuItem(menu, ID_32790, MF_BYCOMMAND | (autoscroll ? MF_CHECKED : MF_UNCHECKED));
+		CheckMenuRadioItem(menu, ID_32785, ID_32786, (dispmode == 0 ? ID_32785 : 
+			(dispmode == 1 ? ID_32786 : 0)), MF_BYCOMMAND);
+	}
+
+	bool confirm(std::wstring text2 = L"") {
+		if (text2.empty()) text2 = DoesUserUsesChinese() ? L"确认" : L"Confirm";
+		return IDOK == MessageBoxW(hwnd, text2.c_str(), text().c_str(), MB_ICONQUESTION | MB_OKCANCEL);
+	}
+
+	void onCommand(EventData& ev) {
+		switch (ev.wParam) {
+		case IDM_ABOUT:
+			MessageBoxW(hwnd, std::format(L"Process Creation And Exit Monitor\n{} {}",
+				DoesUserUsesChinese() ? L"版本" : L"Version",
+				L"1.0.0").c_str(), text().c_str(), MB_ICONINFORMATION);
+			break;
+		case IDM_EXIT:
+			close();
+			break;
+		case ID_32771:
+		case ID_32772:
+			post(MYWM_CREATE_PROCESS, ev.wParam == ID_32771 ? 0 : 1, 0);
+			break;
+		case ID_32773:
+			post(MYWM_ATTACH_PROCESS, 0, 0);
+			break;
+		case ID_32785:
+			dispmode = 0;
+			updateInfo();
+			updateMenuCheck();
+			doLayout();
+			break;
+		case ID_32786:
+			dispmode = 1;
+			updateInfo();
+			updateMenuCheck();
+			doLayout();
+			break;
+		case ID_32790:
+			autoscroll = !autoscroll;
+			updateMenuCheck();
+			break;
+		case ID_32791:
+			clearEvent();
+			break;
+		case ID_32781:
+			if (confirm(DoesUserUsesChinese() ? L"是否确定新建应用程序的实例？" : L"Are you sure "
+				L"you want to create a new instance of this application?")) {
+				STARTUPINFOW si{}; GetStartupInfoW(&si);
+				PROCESS_INFORMATION pi{};
+				auto exe = std::make_unique<WCHAR[]>(32768);
+				GetModuleFileNameW(NULL, exe.get(), 32768);
+				if (CreateProcessW(exe.get(), GetCommandLineW(), NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+					CloseHandle(pi.hProcess);
+					CloseHandle(pi.hThread);
+				}
+				else {
+					MessageBoxW(hwnd, ErrorChecker().message().c_str(), NULL, 0x10);
+				}
+			}
+			break;
+		case ID_32775: // detach selected
+		case ID_32776: // detach all
+		case ID_32778: // force detach selected
+		case ID_32779: // force detach all
+		case ID_32788: // kill selected
+		case ID_32789: // kill all
+			if (dispmode != 1) {
+				MessageBoxW(hwnd, DoesUserUsesChinese() ? L"当前没有在进程列表视图，请先切换视图。" :
+					L"Currently you are not in process list view. Please switch the view first.", NULL, 0x10);
+				break;
+			}
+			if (items.empty()) {
+				MessageBoxW(hwnd, DoesUserUsesChinese() ? L"进程列表为空。" : L"The process list is empty.", 0, 0x10);
+				break;
+			}
+			if (IDOK != confirm()) break;
+			else {
+				bool isAll = (ev.wParam == ID_32776 || ev.wParam == ID_32779 || ev.wParam == ID_32789);
+				std::vector<DWORD> opobj;
+				if (isAll) {
+					for (auto& i : items) opobj.push_back(i.dwProcessId);
+				}
+				else {
+					auto data = list_processes_under_control.get_selected_items();
+					const auto& rows = list_processes_under_control.rows();
+					for (auto& i : data) try {
+						opobj.push_back(std::stoul(rows.at(i).cells.at(0)));
+					}
+					catch (...) {}
+				}
+				if (ev.wParam == ID_32788 || ev.wParam == ID_32789) {
+					size_t fail = 0, skip = 0;
+					std::vector<psinfo> result;
+					{
+						std::lock_guard<std::mutex> lock(itemsLock);
+						result.reserve(items.size());
+						for (const auto& item : items) {
+							for (DWORD pid : opobj) {
+								if (item.dwProcessId == pid) {
+									result.push_back(item);
+									break;
+								}
+							}
+						}
+					}
+					for (auto& i : result) {
+						if (i.hProcess) {
+							if (!TerminateProcess(i.hProcess, 1)) ++fail;
+						}
+						else ++skip;
+					}
+					size_t successCount = result.size() - fail - skip;
+					bool allOk = (fail == 0);
+					MessageBoxW(hwnd, std::format(L"{}{}{}{}{}{}{}", DoesUserUsesChinese() ? L"操作已完成，成功 " :
+						L"The operation has completed.\r\nSuccess: ", successCount, DoesUserUsesChinese() ?
+						L" 个，失败 " : L"\r\nFailure: ", fail, DoesUserUsesChinese() ? L" 个" : L"", skip ? (
+							std::format(L"{}{}{}", DoesUserUsesChinese() ? L"，另有 " : L"\r\nCannot terminate: ",
+								skip, DoesUserUsesChinese() ? L" 个不是由本应用程序创建，无法结束" :
+								L" (they are not created by me)")) : L"", DoesUserUsesChinese() ? L"。" : L""
+					).c_str(), DoesUserUsesChinese() ? L"操作" : L"Operation", allOk ? MB_ICONINFORMATION : 0x10);
+					break;
+				}
+				auto type = (ev.wParam == ID_32775 || ev.wParam == ID_32776) ? workdata::DetachFromProcess : (
+					(ev.wParam == ID_32778 || ev.wParam == ID_32779) ? workdata::ForceDetachKillProcess : (
+						workdata::Unknown
+						)
+					);
+				std::lock_guard gg(workQueueLock);
+				for (auto& i : opobj) {
+					workQueue.push_back(workdata{ .type = type,.content = {.ProcessId = i} });
+				}
+				workEvent.set();
+			}
+			break;
+		case ID_32780:
+			if (IDOK == confirm()) nukeAllSession();
+			break;
+		default: return;
+		}
+		ev.preventDefault();
+	}
+
+	void doLayout() {
+		if (!placeholder_panel || !list) return;
+
+		if (!items.size()) {
+			list.hide();
+			list_processes_under_control.hide();
+			placeholder_panel.show();
+			placeholder_panel.resize(client_rect());
+		}
+		else {
+			placeholder_panel.hide();
+			if (dispmode == 0) {
+				list_processes_under_control.hide();
+				list.show();
+				list.resize(client_rect());
+			}
+			if (dispmode == 1) {
+				list.hide();
+				list_processes_under_control.show();
+				list_processes_under_control.resize(client_rect());
+			}
+		}
+	}
+
+	void nukeAllSession(bool nukeAndDie = false) {
+		std::lock_guard gg(workQueueLock);
+		for (auto& i : items) {
+			workQueue.push_back(workdata{ .type = workdata::ForceDetachKillProcess,
+				.content = {.ProcessId = i.dwProcessId} });
+		}
+		if (nukeAndDie) workQueue.push_back(workdata{ .type = workdata::ExitProcess,.content = {.ExitCode = 0} });
+		workEvent.set();
+	}
+
+	void onAttemptClose(EventData& ev) {
+		if (items.empty()) return;
+		ev.preventDefault();
+		post(MYWM_CONFIRM_EXIT);
+	}
+
+	void onConfirmExit(EventData& ev) {
+		ev.preventDefault();
+		int user2 = 0;
+		TaskDialog(hwnd, NULL, DoesUserUsesChinese() ? L"确定退出应用程序？" : L"Are you sure you want to exit?",
+			DoesUserUsesChinese() ? L"仍然有正在被附加的应用程序。请选择它们的处理方法。" : L"There are still attached"
+			L" processes. Please select how do you want to deal with them.", DoesUserUsesChinese() ? L"点击「是」以"
+			L"拆离它们，然后退出。\n点击「否」以强制拆离它们，然后退出。\n点击「取消」以继续使用应用程序。\n点击「关闭」以"
+			L"强制关闭应用程序。" : L"Click \"Yes\" to detach them, then exit.\nClick \"No\" to force detach them, "
+			L"then exit.\nClick \"Cancel\" to continue using the application.\nClick \"Close\" to force close the "
+			"application.",
+			TDCBF_YES_BUTTON | TDCBF_NO_BUTTON | TDCBF_CLOSE_BUTTON | TDCBF_CANCEL_BUTTON, TD_WARNING_ICON, &user2);
+		if (user2 == IDCANCEL) return;
+		if (user2 == IDCLOSE) ExitProcess(0);
+		if (user2 == IDYES) { destroy(); return; } // the handler automatically detach before thread exit
+		if (user2 == IDNO) {
+			disable();
+			nukeAllSession(true);
+		}
+	}
+
+	void onMyCreateProcess(EventData& ev) {
+		ev.preventDefault();
+		bool detailed = (ev.wParam);
+		if (detailed) {
+			MessageBoxW(hwnd, L"Not implemented", 0, 0x10);
+			return;
+		}
+		auto user2 = GetUserOpenFileName(hwnd);
+		if (user2.empty()) return;
+		STARTUPINFOW si{}; PROCESS_INFORMATION pi{};
+		if (!CreateProcessW(user2.c_str(), NULL, NULL, NULL, FALSE, CREATE_SUSPENDED | CREATE_NEW_CONSOLE |
+			CREATE_NEW_PROCESS_GROUP | CREATE_DEFAULT_ERROR_MODE, NULL, (user2 + L"/..").c_str(), &si, &pi)) {
+			MessageBoxW(hwnd, ErrorChecker().message().c_str(), L"Cannot Create Process", MB_ICONERROR);
+			return;
+		}
+		addItem(psinfo{ .hProcess = pi.hProcess, .dwProcessId = pi.dwProcessId });
+		workdata work{};
+		work.type = work.AttachToProcess;
+		work.content.ProcessId = pi.dwProcessId;
+		work.content.ResumeAndCloseTheThreadAfterAttach = pi.hThread;
+		insertWork(work);
+		doLayout();
+	}
+
+	void onMyAttachProcess(EventData& ev) {
+		ev.preventDefault();
+		InputDialog idd(hwnd);
+		auto pid2 = idd.getInput<DWORD>(DoesUserUsesChinese() ? L"输入目标进程标识符:" : L"Please input target PID:");
+		if (!pid2.has_value()) return;
+		DWORD pid = pid2.value();
+		if (!pid) return;
+		addItem(psinfo{ .hProcess = NULL,.dwProcessId = pid });
+		workdata work{};
+		work.type = work.AttachToProcess;
+		work.content.ProcessId = pid;
+		insertWork(work);
+		doLayout();
+	}
+};
+
+int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
+					 _In_opt_ HINSTANCE hPrevInstance,
+					 _In_ LPWSTR    lpCmdLine,
+					 _In_ int       nCmdShow)
+{
+	UNREFERENCED_PARAMETER(hInstance);
+	UNREFERENCED_PARAMETER(hPrevInstance);
+	UNREFERENCED_PARAMETER(lpCmdLine);
+
+	SetThreadDescription(GetCurrentThread(), L"Graphics User Interface Thread");
+
+	EnableDebugPrivilege();
+
+	//Window::set_default_font(L"TODO");
+
+	ProcessCreationAndExitMonitor_MainWindow app;
+#ifndef NDEBUG
+	app.set_global_option(app.Option_DebugMode, 1);
+#endif
+	app.create();
+	app.set_main_window();
+	app.center();
+	app.show(nCmdShow);
+	return app.run();
+}
+

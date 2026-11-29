@@ -1,0 +1,7 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="ProcessCreationAndExitMonitor/ProcessCreationAndExitMonitor.vcxproj" Id="fd75c566-a572-4558-8ffc-b861f78bc9ae" />
+</Solution>
