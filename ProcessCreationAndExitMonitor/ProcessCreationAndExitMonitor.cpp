@@ -519,7 +519,7 @@ protected:
 		}, &stopEvent, &workEvent);
 
 		list_processes_under_control.onContextMenu([this](SimpleListView::ContextMenuInfo ev) {
-			HMENU menu1 = GetSubMenu(GetMenu(hwnd), 1);
+			HMENU menu1 = GetSubMenu(GetMenu(hwnd), 2);
 			if (!menu1) return;
 			TrackPopupMenu(menu1, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
 				ev.realPos.x, ev.realPos.y, 0, hwnd, NULL);
@@ -656,7 +656,7 @@ protected:
 			dialog::TaskDialog dlg;
 			dlg.owner(hwnd).title(text()).instruction(text()).content(std::format(L"{} {}",
 				DoesUserUsesChinese() ? L"版本" : L"Version",
-				L"1.1.0"
+				L"1.1.1"
 			)).icon(dialog::TaskDialog::Icon::Information).closable(true).add_button({
 				.id = 0x101,.text = DoesUserUsesChinese() ? L"打开项目主页" : L"Open Project Homepage"
 			}).common_buttons(TDCBF_CLOSE_BUTTON).show();
