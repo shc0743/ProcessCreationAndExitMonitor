@@ -362,8 +362,8 @@ protected:
 								}
 								return false;
 							});
-							std::erase(debugging, ev.dwProcessId);
 						}
+						std::erase(debugging, ev.dwProcessId);
 						post(MYWM_FULLUPDATE);
 						//dwContinueStatus = OnExitProcessDebugEvent(DebugEv);
 						break;
@@ -501,8 +501,8 @@ protected:
 									}
 									return false;
 								});
-								std::erase(debugging, i.content.ProcessId);
 							}
+							std::erase(debugging, i.content.ProcessId);
 							addEvent(i.content.ProcessId, INFINITE, (i.type == workdata::ForceDetachKillProcess) ?
 								L"Force detached and killed process" : L"Detached from process");
 							post(MYWM_FULLUPDATE);
@@ -602,11 +602,14 @@ protected:
 		}
 		if (dispmode == 1) {
 			std::vector<SimpleListView::Row> rows;
-			for (auto& i : items) {
-				rows.push_back(SimpleListView::Row{ .cells = {
-					std::to_wstring(i.dwProcessId),
-					std::to_wstring((UINT_PTR)i.hProcess),
-				}, .image = -1 });
+			{
+				std::lock_guard lock(itemsLock);
+				for (auto& i : items) {
+					rows.push_back(SimpleListView::Row{ .cells = {
+						std::to_wstring(i.dwProcessId),
+						std::to_wstring((UINT_PTR)i.hProcess),
+					}, .image = -1 });
+				}
 			}
 			list_processes_under_control.set_rows(rows);
 		}
@@ -622,15 +625,26 @@ protected:
 
 	bool confirm(std::wstring text2 = L"") {
 		if (text2.empty()) text2 = DoesUserUsesChinese() ? L"确认" : L"Confirm";
-		return IDOK == MessageBoxW(hwnd, text2.c_str(), text().c_str(), MB_ICONQUESTION | MB_OKCANCEL);
+		return Window::confirm(text2);
 	}
 
 	void onCommand(EventData& ev) {
 		switch (ev.wParam) {
 		case IDM_ABOUT:
-			MessageBoxW(hwnd, std::format(L"Process Creation And Exit Monitor\n{} {}",
+		{
+			dialog::TaskDialog dlg;
+			dlg.owner(hwnd).title(text()).instruction(text()).content(std::format(L"{} {}",
 				DoesUserUsesChinese() ? L"版本" : L"Version",
-				L"1.0.1").c_str(), text().c_str(), MB_ICONINFORMATION);
+				L"1.0.2"
+			)).icon(dialog::TaskDialog::Icon::Information).closable(true).add_button({
+				.id = 0x101,.text = DoesUserUsesChinese() ? L"打开项目主页" : L"Open Project Homepage"
+			}).common_buttons(TDCBF_CLOSE_BUTTON).show();
+			if (dlg.nButton() == 0x101) {
+				wchar_t page[] = L"kwwsv=22jlwkxe1frp2vkf3:762SurfhvvFuhdwlrqDqgH{lwPrqlwru";
+				for (size_t i = 0; page[i]; ++i) page[i] -= 3;
+				ShellExecuteW(hwnd, L"open", page, NULL, NULL, SW_NORMAL);
+			}
+		}
 			break;
 		case IDM_EXIT:
 			close();
@@ -693,19 +707,27 @@ protected:
 		case ID_32788: // kill selected
 		case ID_32789: // kill all
 			if (dispmode != 1) {
-				MessageBoxW(hwnd, DoesUserUsesChinese() ? L"当前没有在进程列表视图，请先切换视图。" :
-					L"Currently you are not in process list view. Please switch the view first.", NULL, 0x10);
+				alert(DoesUserUsesChinese() ? L"当前没有在进程列表视图，请先切换视图。" :
+					L"Currently you are not in process list view. Please switch the view first.", std::nullopt, IDI_ERROR);
 				break;
 			}
-			if (items.empty()) {
-				MessageBoxW(hwnd, DoesUserUsesChinese() ? L"进程列表为空。" : L"The process list is empty.", 0, 0x10);
-				break;
+			{
+				bool isEmpty;
+				{
+					std::lock_guard lock(itemsLock);
+					isEmpty = items.empty();
+				}
+				if (isEmpty) {
+					alert(DoesUserUsesChinese() ? L"进程列表为空。" : L"The process list is empty.", std::nullopt, IDI_ERROR);
+					break;
+				}
 			}
 			if (IDOK != confirm()) break;
 			else {
 				bool isAll = (ev.wParam == ID_32776 || ev.wParam == ID_32779 || ev.wParam == ID_32789);
 				std::vector<DWORD> opobj;
 				if (isAll) {
+					std::lock_guard lock(itemsLock);
 					for (auto& i : items) opobj.push_back(i.dwProcessId);
 				}
 				else {
@@ -721,7 +743,6 @@ protected:
 					std::vector<psinfo> result;
 					{
 						std::lock_guard lock(itemsLock);
-						size = items.size();
 						result.reserve(size);
 						for (const auto& item : items) {
 							for (auto& pid : opobj) {
@@ -732,6 +753,7 @@ protected:
 							}
 						}
 					}
+					size = result.size();
 
 					std::unordered_set<DWORD> toRemove;
 					for (auto& i : result) {
@@ -785,7 +807,12 @@ protected:
 	void doLayout() {
 		if (!placeholder_panel || !list) return;
 
-		if (!items.size()) {
+		size_t size = 0;
+		{
+			std::lock_guard lock(itemsLock);
+			size = items.size();
+		}
+		if (!size) {
 			list.hide();
 			list_processes_under_control.hide();
 			placeholder_panel.show();
@@ -808,16 +835,22 @@ protected:
 
 	void nukeAllSession(bool nukeAndDie = false) {
 		std::lock_guard gg(workQueueLock);
-		for (auto& i : items) {
-			workQueue.push_back(workdata{ .type = workdata::ForceDetachKillProcess,
-				.content = {.ProcessId = i.dwProcessId} });
+		{
+			std::lock_guard lock(itemsLock);
+			for (auto& i : items) {
+				workQueue.push_back(workdata{ .type = workdata::ForceDetachKillProcess,
+					.content = {.ProcessId = i.dwProcessId} });
+			}
 		}
 		if (nukeAndDie) workQueue.push_back(workdata{ .type = workdata::ExitProcess,.content = {.ExitCode = 0} });
 		workEvent.set();
 	}
 
 	void onAttemptClose(EventData& ev) {
-		if (items.empty()) return;
+		{
+			std::lock_guard lock(itemsLock);
+			if (items.empty()) return;
+		}
 		ev.preventDefault();
 		post(MYWM_CONFIRM_EXIT);
 	}
