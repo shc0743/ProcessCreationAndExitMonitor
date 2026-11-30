@@ -7,6 +7,7 @@
 #include "shellutil.hpp"
 #include "dbghlp.hpp"
 #include <unordered_set>
+#include <filesystem>
 
 #pragma comment(linker, "\"/manifestdependency:type='win32' \
 	name='Microsoft.Windows.Common-Controls' version='6.0.0.0' \
@@ -40,6 +41,7 @@ static std::wstring GetFilePathByHandle(HANDLE hFile, DWORD dwFlags = FILE_NAME_
 
 // app internal
 constexpr UINT MYWM_CONFIRM_EXIT = WM_USER + 0x100 + 0x1;
+constexpr UINT MYWM_PASTE_RUN = WM_USER + 0x100 + 0x2;
 // app cross
 constexpr UINT MYWM_FULLUPDATE = WM_USER + 0x200 + 0x1;
 constexpr UINT MYWM_INFOUPDATE = WM_USER + 0x200 + 0x2;
@@ -159,19 +161,13 @@ protected:
 	std::vector<SimpleListView::Row> EventsList;
 	SRWLOCK EventsListLock;
 
-	void setup_event_handlers() override {
-		WINDOW_add_handler(WM_MENU_CHECKED, onCommand);
-		WINDOW_add_handler(WM_WINDOWPOSCHANGED, [this](EventData&) { doLayout(); });
-		WINDOW_add_handler(WM_CLOSE, onAttemptClose);
-		WINDOW_add_handler(WM_QUERYENDSESSION, [this](EventData&) { destroy(); });
-		WINDOW_add_handler(MYWM_CONFIRM_EXIT, onConfirmExit);
-		WINDOW_add_handler(MYWM_FULLUPDATE, [this](EventData&) { updateInfo(); doLayout(); update(); });
-		WINDOW_add_handler(MYWM_INFOUPDATE, [this](EventData&) { updateInfo(); });
-		WINDOW_add_handler(MYWM_CREATE_PROCESS, onMyCreateProcess);
-		WINDOW_add_handler(MYWM_ATTACH_PROCESS, onMyAttachProcess);
-	}
+	std::wstring saveFilePath;
+
+	std::wstring sysTitleSuffix;
 
 	void onCreated() override {
+		sysTitleSuffix = L"Process Creation And Exit Monitor";
+
 		SetMenu(hwnd, LoadMenuW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDC_PROCESSCREATIONANDEXITMONITOR)));
 		placeholder_panel.create();
 		append(placeholder_panel);
@@ -466,7 +462,8 @@ protected:
 							if (i.content.ResumeAndCloseTheThreadAfterAttach) {
 #pragma warning(push)
 #pragma warning(disable: 6258)
-								if (i.content.KillIfFail) TerminateThread(i.content.ResumeAndCloseTheThreadAfterAttach, 1);
+								if (i.content.KillIfFail)
+									TerminateThread(i.content.ResumeAndCloseTheThreadAfterAttach, 1);
 #pragma warning(pop)
 								CloseHandle(i.content.ResumeAndCloseTheThreadAfterAttach);
 							}
@@ -515,7 +512,6 @@ protected:
 					}
 				}
 			}
-			//MessageBoxW(0, L"died", 0, 0);
 			for (auto& i : debugging) {
 				DebugActiveProcessStop(i); // so that they will not be killed
 			}
@@ -525,9 +521,12 @@ protected:
 		list_processes_under_control.onContextMenu([this](SimpleListView::ContextMenuInfo ev) {
 			HMENU menu1 = GetSubMenu(GetMenu(hwnd), 1);
 			if (!menu1) return;
-			TrackPopupMenu(menu1, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON, ev.realPos.x, ev.realPos.y, 0, hwnd, NULL);
+			TrackPopupMenu(menu1, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
+				ev.realPos.x, ev.realPos.y, 0, hwnd, NULL);
 		});
 
+		// for small or special logic we use framework hotkey;
+		// for menu keys we use haccel so that same logic does not appear twice.
 		register_hot_key(true, false, false, 'W', [this](HotKeyProcData& ev) {
 			ev.preventDefault();
 			close();
@@ -535,6 +534,11 @@ protected:
 		register_hot_key(true, false, false, 'X', [this](HotKeyProcData& ev) {
 			ev.preventDefault();
 			clearEvent();
+		}, HotKeyOptions::Windowed);
+		register_hot_key(true, false, false, 'V', [this](HotKeyProcData& ev) {
+			if (GetFocus() != hwnd) return;
+			ev.preventDefault();
+			post(MYWM_PASTE_RUN);
 		}, HotKeyOptions::Windowed);
 		register_hot_key(true, false, false, '1', [this](HotKeyProcData& ev) {
 			ev.preventDefault();
@@ -564,6 +568,21 @@ protected:
 		if (worker.joinable()) worker.join();
 	}
 
+	void setup_event_handlers() override {
+		DragAcceptFiles(hwnd, TRUE);
+		WINDOW_add_handler(WM_MENU_CHECKED, onCommand);
+		WINDOW_add_handler(WM_WINDOWPOSCHANGED, [this](EventData&) { doLayout(); });
+		WINDOW_add_handler(WM_CLOSE, onAttemptClose);
+		WINDOW_add_handler(WM_QUERYENDSESSION, [this](EventData&) { destroy(); });
+		WINDOW_add_handler(WM_DROPFILES, onDropFiles);
+		WINDOW_add_handler(MYWM_CONFIRM_EXIT, onConfirmExit);
+		WINDOW_add_handler(MYWM_PASTE_RUN, onPasteRun);
+		WINDOW_add_handler(MYWM_FULLUPDATE, [this](EventData&) { updateInfo(); doLayout(); update(); });
+		WINDOW_add_handler(MYWM_INFOUPDATE, [this](EventData&) { updateInfo(); });
+		WINDOW_add_handler(MYWM_CREATE_PROCESS, onMyCreateProcess);
+		WINDOW_add_handler(MYWM_ATTACH_PROCESS, onMyAttachProcess);
+	}
+
 	void insertWork(const workdata& data) {
 		std::lock_guard gg(workQueueLock);
 		workQueue.push_back(data);
@@ -590,7 +609,7 @@ protected:
 	void clearEvent() {
 		w32oop::util::SRWLockGuard gg(&EventsListLock, w32oop::util::SRWLockGuard::Exclusive);
 		EventsList.clear();
-		post(MYWM_INFOUPDATE);
+		post(MYWM_FULLUPDATE);
 	}
 
 	void updateInfo() {
@@ -618,9 +637,11 @@ protected:
 	void updateMenuCheck() {
 		HMENU menu = GetMenu(hwnd);
 		CheckMenuItem(menu, ID_32790, MF_BYCOMMAND | (autoscroll ? MF_CHECKED : MF_UNCHECKED));
-		CheckMenuItem(menu, ID_32792, MF_BYCOMMAND | ((get_extended_style() & WS_EX_TOPMOST) ? MF_CHECKED : MF_UNCHECKED));
+		CheckMenuItem(menu, ID_32792, MF_BYCOMMAND | 
+			((get_extended_style() & WS_EX_TOPMOST) ? MF_CHECKED : MF_UNCHECKED));
 		CheckMenuRadioItem(menu, ID_32785, ID_32786, (dispmode == 0 ? ID_32785 : 
 			(dispmode == 1 ? ID_32786 : 0)), MF_BYCOMMAND);
+		EnableMenuItem(menu, ID_32793, IsUserAnAdmin() ? MF_DISABLED | MF_GRAYED : MF_ENABLED);
 	}
 
 	bool confirm(std::wstring text2 = L"") {
@@ -635,7 +656,7 @@ protected:
 			dialog::TaskDialog dlg;
 			dlg.owner(hwnd).title(text()).instruction(text()).content(std::format(L"{} {}",
 				DoesUserUsesChinese() ? L"版本" : L"Version",
-				L"1.0.2"
+				L"1.1.0"
 			)).icon(dialog::TaskDialog::Icon::Information).closable(true).add_button({
 				.id = 0x101,.text = DoesUserUsesChinese() ? L"打开项目主页" : L"Open Project Homepage"
 			}).common_buttons(TDCBF_CLOSE_BUTTON).show();
@@ -657,9 +678,11 @@ protected:
 			post(MYWM_ATTACH_PROCESS, 0, 0);
 			break;
 		case ID_32782:
+			alert(L"Not implemented", std::nullopt, TD_ERROR_ICON);
+			break;
 		case ID_32783:
 		case ID_32784:
-			MessageBoxW(hwnd, L"Not implemented", 0, 0x10);
+			saveData(ev.wParam == ID_32784 ? true : false);
 			break;
 		case ID_32785:
 			dispmode = 0;
@@ -684,6 +707,9 @@ protected:
 			set_topmost(!(get_extended_style() & WS_EX_TOPMOST));
 			updateMenuCheck();
 			break;
+		case ID_32794:
+			post(MYWM_PASTE_RUN);
+			break;
 		case ID_32781:
 			if (confirm(DoesUserUsesChinese() ? L"是否确定新建应用程序的实例？" : L"Are you sure "
 				L"you want to create a new instance of this application?")) {
@@ -696,9 +722,33 @@ protected:
 					CloseHandle(pi.hThread);
 				}
 				else {
-					MessageBoxW(hwnd, ErrorChecker().message().c_str(), NULL, 0x10);
+					alert(ErrorChecker().message(), L"Error", TD_ERROR_ICON);
 				}
 			}
+			break;
+		case ID_32793:
+		{
+			auto exe = std::make_unique<WCHAR[]>(32768);
+			GetModuleFileNameW(NULL, exe.get(), 32768);
+			SHELLEXECUTEINFOW s{};
+			s.cbSize = sizeof(s);
+			s.hwnd = hwnd;
+			s.lpFile = exe.get();
+			s.lpVerb = L"runas";
+			s.lpParameters = L"/wait";
+			s.nShow = SW_NORMAL;
+			s.fMask = SEE_MASK_NOCLOSEPROCESS;
+			if (ShellExecuteExW(&s)) {
+				if (send(MYWM_CONFIRM_EXIT) != 1) {
+					// user is not exiting...
+					TerminateProcess(s.hProcess, 1);
+				}
+				CloseHandle(s.hProcess);
+			}
+			else {
+				alert(ErrorChecker().message(), L"Error", TD_ERROR_ICON);
+			}
+		}
 			break;
 		case ID_32775: // detach selected
 		case ID_32776: // detach all
@@ -708,7 +758,8 @@ protected:
 		case ID_32789: // kill all
 			if (dispmode != 1) {
 				alert(DoesUserUsesChinese() ? L"当前没有在进程列表视图，请先切换视图。" :
-					L"Currently you are not in process list view. Please switch the view first.", std::nullopt, IDI_ERROR);
+					L"Currently you are not in process list view. Please switch the view first.",
+					std::nullopt, TD_ERROR_ICON);
 				break;
 			}
 			{
@@ -718,7 +769,8 @@ protected:
 					isEmpty = items.empty();
 				}
 				if (isEmpty) {
-					alert(DoesUserUsesChinese() ? L"进程列表为空。" : L"The process list is empty.", std::nullopt, IDI_ERROR);
+					alert(DoesUserUsesChinese() ? L"进程列表为空。" : L"The process list is empty.",
+						std::nullopt, TD_ERROR_ICON);
 					break;
 				}
 			}
@@ -775,13 +827,14 @@ protected:
 
 					size_t successCount = size - fail - skip;
 					bool allOk = (fail == 0);
-					MessageBoxW(hwnd, std::format(L"{}{}{}{}{}{}{}", DoesUserUsesChinese() ? L"操作已完成，成功 " :
+					alert(std::format(L"{}{}{}{}{}{}{}", DoesUserUsesChinese() ? L"操作已完成，成功 " :
 						L"The operation has completed.\r\nSuccess: ", successCount, DoesUserUsesChinese() ?
 						L" 个，失败 " : L"\r\nFailure: ", fail, DoesUserUsesChinese() ? L" 个" : L"", skip ? (
 							std::format(L"{}{}{}", DoesUserUsesChinese() ? L"，另有 " : L"\r\nCannot kill: ",
 								skip, DoesUserUsesChinese() ? L" 个不是由本应用程序创建，无法杀死" :
 								L" (they are not created by me)")) : L"", DoesUserUsesChinese() ? L"。" : L""
-					).c_str(), DoesUserUsesChinese() ? L"操作" : L"Operation", allOk ? MB_ICONINFORMATION : 0x10);
+					).c_str(), DoesUserUsesChinese() ? L"操作" : L"Operation",
+						allOk ? IDI_INFORMATION : TD_ERROR_ICON);
 					break;
 				}
 				auto type = (ev.wParam == ID_32775 || ev.wParam == ID_32776) ? workdata::DetachFromProcess : (
@@ -799,6 +852,10 @@ protected:
 		case ID_32780:
 			if (IDOK == confirm()) nukeAllSession();
 			break;
+		case ID_32796:
+			if (dispmode == 0) list.select_all();
+			if (dispmode == 1) list_processes_under_control.select_all();
+			break;
 		default: return;
 		}
 		ev.preventDefault();
@@ -807,12 +864,13 @@ protected:
 	void doLayout() {
 		if (!placeholder_panel || !list) return;
 
-		size_t size = 0;
+		bool isEmpty = false;
 		{
 			std::lock_guard lock(itemsLock);
-			size = items.size();
+			w32oop::util::SRWLockGuard gg(&EventsListLock, w32oop::util::SRWLockGuard::Shared);
+			isEmpty = items.empty() && EventsList.empty();
 		}
-		if (!size) {
+		if (isEmpty) {
 			list.hide();
 			list_processes_under_control.hide();
 			placeholder_panel.show();
@@ -846,6 +904,39 @@ protected:
 		workEvent.set();
 	}
 
+	void onDropFiles(EventData& ev) {
+		ev.preventDefault();
+
+		HDROP hDrop = (HDROP)ev.wParam;
+		auto szFilePath = std::make_unique<WCHAR[]>(32768);
+		int fileCount = DragQueryFileW(hDrop, (UINT)-1, NULL, 0); // 获取拖放文件的数量
+
+		LVITEMW lvI{};
+		// Initialize LVITEM members that are common to all items.
+		lvI.pszText = LPSTR_TEXTCALLBACK; // Sends an LVN_GETDISPINFO message.
+		lvI.mask = LVIF_TEXT | LVIF_STATE;
+		lvI.stateMask = 0;
+		lvI.iSubItem = 0;
+		lvI.state = 0;
+
+		std::unordered_set<std::wstring> files;
+
+		// 遍历所有拖放的文件  
+		for (int i = 0; i < fileCount; ++i) {
+			if (DragQueryFileW(hDrop, i, szFilePath.get(), 32768)) // 获取文件路径
+				files.emplace(szFilePath.get());
+		}
+
+		DragFinish(hDrop);
+
+		if (!files.empty() && confirm(DoesUserUsesChinese() ? 
+			std::format(L"确认运行 {} 个文件？", files.size()) :
+			std::format(L"Are you sure you want to launch {} files?", files.size())
+		)) {
+			for (auto& i : files) normalLaunch(i);
+		}
+	}
+
 	void onAttemptClose(EventData& ev) {
 		{
 			std::lock_guard lock(itemsLock);
@@ -856,38 +947,52 @@ protected:
 	}
 
 	void onConfirmExit(EventData& ev) {
+		{
+			bool isEmpty;
+			{
+				std::lock_guard lock(itemsLock);
+				isEmpty = items.empty();
+			}
+			if (isEmpty) {
+				destroy();
+				ev.returnValue(1);
+				return;
+			}
+		}
 		ev.preventDefault();
-		int user2 = 0;
-		TaskDialog(hwnd, NULL, DoesUserUsesChinese() ? L"确定退出应用程序？" : L"Are you sure you want to exit?",
-			DoesUserUsesChinese() ? L"仍然有正在被附加的应用程序。请选择它们的处理方法。" : L"There are still attached"
-			L" processes. Please select how do you want to deal with them.", DoesUserUsesChinese() ? L"点击「是」以"
-			L"拆离它们，然后退出。\n点击「否」以强制拆离它们，然后退出。\n点击「取消」以继续使用应用程序。\n点击「关闭」以"
-			L"强制关闭应用程序。" : L"Click \"Yes\" to detach them, then exit.\nClick \"No\" to force detach them, "
-			L"then exit.\nClick \"Cancel\" to continue using the application.\nClick \"Close\" to force close the "
-			"application.",
-			TDCBF_YES_BUTTON | TDCBF_NO_BUTTON | TDCBF_CLOSE_BUTTON | TDCBF_CANCEL_BUTTON, TD_WARNING_ICON, &user2);
-		if (user2 == IDCANCEL) return;
-		if (user2 == IDCLOSE) ExitProcess(0);
-		if (user2 == IDYES) { destroy(); return; } // the handler automatically detach before thread exit
-		if (user2 == IDNO) {
+		dialog::TaskDialog dlg;
+		dlg.owner(hwnd).title(DoesUserUsesChinese() ? L"确定退出应用程序？" : L"Are you sure you want to exit?")
+			.instruction(DoesUserUsesChinese() ? L"仍然有正在被附加的应用程序。请选择它们的处理方法。" :
+				L"There are still attached processes. Please select how do you want to deal with them.").content(
+					DoesUserUsesChinese() ? L"点击「拆离」以拆离它们，然后退出。\n点击「强制拆离」以强制拆离它们，然后"
+					"退出。\n点击「取消」以继续使用应用程序。\n点击「关闭」以强制关闭应用程序。" : L"Click \"Detach\" "
+					"to detach them, then exit.\nClick \"Force Detach\" to force detach them, then exit.\nClick \""
+					"Cancel\" to continue using the application.\nClick \"Close\" to force close the application.")
+			.common_buttons(TDCBF_CLOSE_BUTTON | TDCBF_CANCEL_BUTTON)
+			.add_button({ .id = 0x101, .text = DoesUserUsesChinese() ? L"拆离" : L"Detach" })
+			.add_button({ .id = 0x102, .text = DoesUserUsesChinese() ? L"强制拆离" : L"Force Detach" })
+			.icon(dialog::TaskDialog::Icon::Question).show();
+		if (dlg.nButton() == IDCANCEL) return;
+		if (dlg.nButton() == IDCLOSE) ExitProcess(0);
+		if (dlg.nButton() == 0x101) {
+			destroy(); ev.returnValue(1); return;
+		} // the handler automatically detach before thread exit
+		if (dlg.nButton() == 0x102) {
 			disable();
 			nukeAllSession(true);
+			ev.returnValue(1);
 		}
 	}
 
-	void onMyCreateProcess(EventData& ev) {
-		ev.preventDefault();
-		bool detailed = (ev.wParam);
-		if (detailed) {
-			MessageBoxW(hwnd, L"Not implemented", 0, 0x10);
-			return;
-		}
-		auto user2 = GetUserOpenFileName(hwnd);
-		if (user2.empty()) return;
+	void normalLaunch(std::wstring app) {
 		STARTUPINFOW si{}; PROCESS_INFORMATION pi{};
-		if (!CreateProcessW(user2.c_str(), NULL, NULL, NULL, FALSE, CREATE_SUSPENDED | CREATE_NEW_CONSOLE |
-			CREATE_NEW_PROCESS_GROUP | CREATE_DEFAULT_ERROR_MODE, NULL, (user2 + L"/..").c_str(), &si, &pi)) {
-			MessageBoxW(hwnd, ErrorChecker().message().c_str(), L"Cannot Create Process", MB_ICONERROR);
+		if (!CreateProcessW(app.c_str(), NULL, NULL, NULL, FALSE, CREATE_SUSPENDED | CREATE_NEW_CONSOLE |
+			CREATE_NEW_PROCESS_GROUP | CREATE_DEFAULT_ERROR_MODE, NULL,
+			std::filesystem::path(app).parent_path().wstring().c_str(), &si, &pi)) {
+			dialog::TaskDialog().owner(hwnd).title(L"Cannot Create Process").icon(dialog::TaskDialog::Icon::Error)
+				.instruction(ErrorChecker().message())
+				.content(app)
+				.show();
 			return;
 		}
 		addItem(psinfo{ .hProcess = pi.hProcess, .dwProcessId = pi.dwProcessId });
@@ -898,6 +1003,37 @@ protected:
 		work.content.KillIfFail = TRUE;
 		insertWork(work);
 		doLayout();
+	}
+
+	void onPasteRun(EventData& ev) {
+		ev.preventDefault();
+		try {
+			auto files = Clipboard::openSession(hwnd).getFiles();
+			if (!files.has_value()) {
+				alert(DoesUserUsesChinese() ? L"剪贴板中没有文件。" : L"There are no files in the clipboard.",
+					std::nullopt, TD_ERROR_ICON);
+				return;
+			}
+			if (confirm(DoesUserUsesChinese() ?
+				std::format(L"确认运行 {} 个文件？", files.value().size()) :
+				std::format(L"Are you sure you want to launch {} files?", files.value().size())
+			)) for (auto& i : files.value()) normalLaunch(i);
+		}
+		catch (...) {
+			alert(L"Cannot paste", L"Error", TD_ERROR_ICON);
+		}
+	}
+
+	void onMyCreateProcess(EventData& ev) {
+		ev.preventDefault();
+		bool detailed = (ev.wParam);
+		if (detailed) {
+			alert(L"Not implemented", L"Error", TD_ERROR_ICON);
+			return;
+		}
+		auto user2 = GetUserOpenFileName(hwnd);
+		if (user2.empty()) return;
+		normalLaunch(user2);
 	}
 
 	void onMyAttachProcess(EventData& ev) {
@@ -914,6 +1050,38 @@ protected:
 		insertWork(work);
 		doLayout();
 	}
+
+	void saveData(bool forceNewFile) {
+		if (forceNewFile || saveFilePath.empty()) {
+			saveFilePath = GetUserSaveFileName(hwnd);
+			if (saveFilePath.empty()) return;
+		}
+		w32FileHandle hFile = CreateFileW(saveFilePath.c_str(), FILE_WRITE_DATA, 0, NULL,
+			CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+		if (!hFile.is_valid()) {
+			alert(ErrorChecker().message(), L"Cannot Save", TD_ERROR_ICON);
+			return;
+		}
+		BYTE buf1[4]{};
+		buf1[0] = 0xEF;
+		buf1[1] = 0xBB;
+		buf1[2] = 0xBF;
+		DWORD a{}, b{};
+		a = 3;
+		(void)WriteFile(hFile, buf1, a, &b, NULL);
+		for (auto& i : list.rows()) {
+			std::wstring buf;
+			for (auto& j : i.cells) {
+				buf += j; buf += L"\t";
+			}
+			buf.pop_back();
+			buf.append(L"\r\n");
+			std::string u8buf = w32oop::util::str::encodings::utf16_utf8(buf);
+			(void)WriteFile(hFile, u8buf.data(), (DWORD)u8buf.size(), &b, NULL);
+		}
+		text(std::format(L"[{}] - {}", saveFilePath, sysTitleSuffix));
+		alert(L"Saved");
+	}
 };
 
 int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
@@ -921,15 +1089,24 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
 					 _In_ LPWSTR    lpCmdLine,
 					 _In_ int       nCmdShow)
 {
-	UNREFERENCED_PARAMETER(hInstance);
 	UNREFERENCED_PARAMETER(hPrevInstance);
-	UNREFERENCED_PARAMETER(lpCmdLine);
+
+	using namespace std;
+	if (lpCmdLine == L"/wait"s) {
+		w32ProcessHandle hParent = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+			FALSE, GetParentIdentifier(GetCurrentProcessId()));
+		if (hParent.is_valid()) {
+			WaitForSingleObject(hParent, INFINITE);
+		}
+	}
 
 	SetThreadDescription(GetCurrentThread(), L"Graphics User Interface Thread");
 
 	EnableDebugPrivilege();
 
 	//Window::set_default_font(L"TODO");
+
+	Window::set_accelerator(LoadAcceleratorsW(hInstance, MAKEINTRESOURCEW(IDC_PROCESSCREATIONANDEXITMONITOR)));
 
 	ProcessCreationAndExitMonitor_MainWindow app;
 #ifndef NDEBUG
