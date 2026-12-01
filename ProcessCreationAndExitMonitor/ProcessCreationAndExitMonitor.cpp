@@ -42,6 +42,7 @@ static std::wstring GetFilePathByHandle(HANDLE hFile, DWORD dwFlags = FILE_NAME_
 // app internal
 constexpr UINT MYWM_CONFIRM_EXIT = WM_USER + 0x100 + 0x1;
 constexpr UINT MYWM_PASTE_RUN = WM_USER + 0x100 + 0x2;
+constexpr UINT MYWM_COPY_SELECTED_EVENTS = WM_USER + 0x100 + 0x3;
 // app cross
 constexpr UINT MYWM_FULLUPDATE = WM_USER + 0x200 + 0x1;
 constexpr UINT MYWM_INFOUPDATE = WM_USER + 0x200 + 0x2;
@@ -164,6 +165,11 @@ protected:
 	std::wstring saveFilePath;
 
 	std::wstring sysTitleSuffix;
+
+	struct {
+		std::atomic<bool> pscreate = false;
+		std::atomic<bool> psexit = false;
+	} inference;
 
 	void onCreated() override {
 		sysTitleSuffix = L"Process Creation And Exit Monitor";
@@ -301,8 +307,27 @@ protected:
 						if (ev.u.CreateProcessInfo.hProcess) do {
 							DWORD pid = GetProcessId(ev.u.CreateProcessInfo.hProcess);
 							if (std::find(debugging.begin(), debugging.end(), pid) != debugging.end()) break;
-							addEvent(ev.dwProcessId, ev.dwThreadId, std::format(L"Created a process: PID {} File: {}",
-								pid, GetFilePathByHandle(ev.u.CreateProcessInfo.hFile)));
+							DWORD ppid = GetParentIdentifier(pid);
+							auto evstr = std::format(L"Process {} created a process: PID {} File: {}",
+								ppid, pid, GetFilePathByHandle(ev.u.CreateProcessInfo.hFile));
+							addEvent(ev.dwProcessId, ev.dwThreadId, evstr);
+							if (inference.pscreate) {
+								dialog::TaskDialog dlg;
+								dlg.owner(hwnd).title(L"Event Inference")
+									.instruction(L"A process is trying to create a process")
+									.content(evstr)
+									.closeable()
+									.add_button({ 0x101, L"Allow (&Y)" })
+									.add_button({ 0x102, L"Block (&N)" })
+									.default_button(0x101)
+									.icon(dialog::TaskDialog::Icon::Question)
+									.show();
+								if (dlg.nButton() == 0x102) {
+									BOOL r = TerminateProcess(ev.u.CreateProcessInfo.hProcess, 1);
+									addEvent(ev.dwProcessId, ev.dwThreadId, L"User blocked process creation. "
+										L"Blocked: " + std::wstring(r ? L"success" : L"failed"));
+								}
+							}
 							HANDLE copiedProcess = nullptr;
 							if (!DuplicateHandle(GetCurrentProcess(),
 								ev.u.CreateProcessInfo.hProcess,
@@ -347,6 +372,10 @@ protected:
 						// Important: This event might not be triggered, such as process being killed (not normal exit)
 						// so we must not depend on all this
 
+						if (inference.psexit) {
+							dialog::alert(hwnd, std::format(L"Process {} thread {} exited with code {}",
+								ev.dwProcessId, ev.dwThreadId, ev.u.ExitProcess.dwExitCode));
+						}
 						addEvent(ev.dwProcessId, ev.dwThreadId, std::format(L"Process exited with code {}",
 							ev.u.ExitProcess.dwExitCode)); // TODO: if process killed cannot detect. should open&check
 						{
@@ -445,6 +474,21 @@ protected:
 						ExitProcess(i.content.ExitCode);
 						break;
 					case workdata::AttachToProcess:
+						if (true) {
+							auto r = std::find_if(debugging.begin(), debugging.end(), [&i](const DWORD& item) {
+								return item == i.content.ProcessId;
+							});
+							if (r != debugging.end()) {
+								// already attached
+								addEvent(i.content.ProcessId, INFINITE, L"Already attached to the process. "
+									L"Skip the request for attaching again.");
+								if (i.content.ResumeAndCloseTheThreadAfterAttach) {
+									ResumeThread(i.content.ResumeAndCloseTheThreadAfterAttach);
+									CloseHandle(i.content.ResumeAndCloseTheThreadAfterAttach);
+								}
+								break;
+							}
+						}
 						if (!DebugActiveProcess2(i.content.ProcessId)) {
 							ErrorChecker err;
 							{
@@ -525,6 +569,17 @@ protected:
 				ev.realPos.x, ev.realPos.y, 0, hwnd, NULL);
 		});
 
+		list.onContextMenu([this](SimpleListView::ContextMenuInfo ev) {
+			Menu({
+				MenuItem(DoesUserUsesChinese() ? L"复制" : L"Copy", 1, [this] {
+					post(MYWM_COPY_SELECTED_EVENTS);
+				}),
+				MenuItem(DoesUserUsesChinese() ? L"仅复制此格" : L"Copy this cell", 2, [this, &ev] {
+					ClipboardSession(hwnd).setText(list.get_cell(ev.item, ev.subItem));
+				}),
+			}).pop(ev.screenPos, this);
+		});
+
 		// for small or special logic we use framework hotkey;
 		// for menu keys we use haccel so that same logic does not appear twice.
 		register_hot_key(true, false, false, 'W', [this](HotKeyProcData& ev) {
@@ -577,6 +632,7 @@ protected:
 		WINDOW_add_handler(WM_DROPFILES, onDropFiles);
 		WINDOW_add_handler(MYWM_CONFIRM_EXIT, onConfirmExit);
 		WINDOW_add_handler(MYWM_PASTE_RUN, onPasteRun);
+		WINDOW_add_handler(MYWM_COPY_SELECTED_EVENTS, onCopySelectedEvents);
 		WINDOW_add_handler(MYWM_FULLUPDATE, [this](EventData&) { updateInfo(); doLayout(); update(); });
 		WINDOW_add_handler(MYWM_INFOUPDATE, [this](EventData&) { updateInfo(); });
 		WINDOW_add_handler(MYWM_CREATE_PROCESS, onMyCreateProcess);
@@ -592,7 +648,11 @@ protected:
 	void addItem(const psinfo& info) {
 		{
 			std::lock_guard gg(itemsLock);
-			items.push_back(info);
+			auto existing = std::find_if(items.begin(), items.end(), [&info](const psinfo& d) {
+				return d.dwProcessId == info.dwProcessId;
+			});
+			if (existing == items.end()) items.push_back(info);
+			else *existing = info;
 		}
 		updateInfo();
 	}
@@ -642,6 +702,9 @@ protected:
 		CheckMenuRadioItem(menu, ID_32785, ID_32786, (dispmode == 0 ? ID_32785 : 
 			(dispmode == 1 ? ID_32786 : 0)), MF_BYCOMMAND);
 		EnableMenuItem(menu, ID_32793, IsUserAnAdmin() ? MF_DISABLED | MF_GRAYED : MF_ENABLED);
+		CheckMenuItem(menu, ID_32816, MF_BYCOMMAND | (inference.pscreate ? MF_CHECKED : MF_UNCHECKED));
+		CheckMenuItem(menu, ID_32817, MF_BYCOMMAND | (inference.psexit ? MF_CHECKED : MF_UNCHECKED));
+		CheckMenuItem(menu, ID_32818, MF_BYCOMMAND | (FailClosed ? MF_CHECKED : MF_UNCHECKED));
 	}
 
 	bool confirm(std::wstring text2 = L"") {
@@ -656,7 +719,7 @@ protected:
 			dialog::TaskDialog dlg;
 			dlg.owner(hwnd).title(text()).instruction(text()).content(std::format(L"{} {}",
 				DoesUserUsesChinese() ? L"版本" : L"Version",
-				L"1.1.1"
+				L"1.2.0"
 			)).icon(dialog::TaskDialog::Icon::Information).closable(true).add_button({
 				.id = 0x101,.text = DoesUserUsesChinese() ? L"打开项目主页" : L"Open Project Homepage"
 			}).common_buttons(TDCBF_CLOSE_BUTTON).show();
@@ -856,6 +919,25 @@ protected:
 			if (dispmode == 0) list.select_all();
 			if (dispmode == 1) list_processes_under_control.select_all();
 			break;
+		case ID_32815:
+			if (dispmode == 0 && IsWindowVisible(list)) post(MYWM_COPY_SELECTED_EVENTS);
+			else {
+				alert(DoesUserUsesChinese() ? L"不知道要复制什么内容。" : L"Don't know what to copy.",
+					L"Error", TD_ERROR_ICON);
+			}
+			break;
+		case ID_32816:
+			inference.pscreate = !inference.pscreate;
+			updateMenuCheck();
+			break;
+		case ID_32817:
+			inference.psexit = !inference.psexit;
+			updateMenuCheck();
+			break;
+		case ID_32818:
+			FailClosed = !FailClosed;
+			updateMenuCheck();
+			break;
 		default: return;
 		}
 		ev.preventDefault();
@@ -1008,7 +1090,7 @@ protected:
 	void onPasteRun(EventData& ev) {
 		ev.preventDefault();
 		try {
-			auto files = Clipboard::openSession(hwnd).getFiles();
+			auto files = ClipboardSession(hwnd).getFiles();
 			if (!files.has_value()) {
 				alert(DoesUserUsesChinese() ? L"剪贴板中没有文件。" : L"There are no files in the clipboard.",
 					std::nullopt, TD_ERROR_ICON);
@@ -1049,6 +1131,28 @@ protected:
 		work.content.ProcessId = pid;
 		insertWork(work);
 		doLayout();
+	}
+
+	void onCopySelectedEvents(EventData& ev) {
+		ev.preventDefault();
+		try {
+			std::wstring t, buf;
+			auto selected = list.get_selected_items();
+			for (auto& i : selected) {
+				buf.clear();
+				for (auto& j : list.get_row(i).cells) {
+					buf += j;
+					buf += L"\t";
+				}
+				buf.pop_back();
+				buf += L"\r\n";
+				t += buf;
+			}
+			ClipboardSession(hwnd).setText(t);
+		}
+		catch (std::exception& exc) {
+			alert(w32oop::util::str::converts::str_wstr(exc.what()), L"Cannot Copy", TD_ERROR_ICON);
+		}
 	}
 
 	void saveData(bool forceNewFile) {
