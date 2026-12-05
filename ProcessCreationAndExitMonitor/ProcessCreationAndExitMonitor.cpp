@@ -169,7 +169,7 @@ protected:
 	struct {
 		std::atomic<bool> pscreate = false;
 		std::atomic<bool> psexit = false;
-	} inference;
+	} interference;
 
 	void onCreated() override {
 		sysTitleSuffix = L"Process Creation And Exit Monitor";
@@ -311,9 +311,9 @@ protected:
 							auto evstr = std::format(L"Process {} created a process: PID {} File: {}",
 								ppid, pid, GetFilePathByHandle(ev.u.CreateProcessInfo.hFile));
 							addEvent(ev.dwProcessId, ev.dwThreadId, evstr);
-							if (inference.pscreate) {
+							if (interference.pscreate) {
 								dialog::TaskDialog dlg;
-								dlg.owner(hwnd).title(L"Event Inference")
+								dlg.owner(hwnd).title(L"Event Interference")
 									.instruction(L"A process is trying to create a process")
 									.content(evstr)
 									.closeable()
@@ -372,7 +372,7 @@ protected:
 						// Important: This event might not be triggered, such as process being killed (not normal exit)
 						// so we must not depend on all this
 
-						if (inference.psexit) {
+						if (interference.psexit) {
 							dialog::alert(hwnd, std::format(L"Process {} thread {} exited with code {}",
 								ev.dwProcessId, ev.dwThreadId, ev.u.ExitProcess.dwExitCode));
 						}
@@ -580,6 +580,21 @@ protected:
 			}).pop(ev.screenPos, this);
 		});
 
+		auto doCopySelect = [this](EventData& ev) {
+			auto* key = reinterpret_cast<NMLVKEYDOWN*>(ev.lParam);
+			if (key->wVKey == 'C' && (GetKeyState(VK_CONTROL) & 0x8000) &&
+				!(GetKeyState(VK_SHIFT) & 0x8000) &&
+				!(GetKeyState(VK_MENU) & 0x8000) &&
+				!(GetKeyState(VK_LWIN) & 0x8000) &&
+				!(GetKeyState(VK_RWIN) & 0x8000)
+			) {
+				ev.preventDefault();
+				post(MYWM_COPY_SELECTED_EVENTS);
+			}
+		};
+		list.onKeyDown(doCopySelect);
+		list_processes_under_control.onKeyDown(doCopySelect);
+
 		// for small or special logic we use framework hotkey;
 		// for menu keys we use haccel so that same logic does not appear twice.
 		register_hot_key(true, false, false, 'W', [this](HotKeyProcData& ev) {
@@ -625,6 +640,7 @@ protected:
 
 	void setup_event_handlers() override {
 		DragAcceptFiles(hwnd, TRUE);
+		set_accelerator(LoadAcceleratorsW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDC_PROCESSCREATIONANDEXITMONITOR)));
 		WINDOW_add_handler(WM_MENU_CHECKED, onCommand);
 		WINDOW_add_handler(WM_WINDOWPOSCHANGED, [this](EventData&) { doLayout(); });
 		WINDOW_add_handler(WM_CLOSE, onAttemptClose);
@@ -702,8 +718,8 @@ protected:
 		CheckMenuRadioItem(menu, ID_32785, ID_32786, (dispmode == 0 ? ID_32785 : 
 			(dispmode == 1 ? ID_32786 : 0)), MF_BYCOMMAND);
 		EnableMenuItem(menu, ID_32793, IsUserAnAdmin() ? MF_DISABLED | MF_GRAYED : MF_ENABLED);
-		CheckMenuItem(menu, ID_32816, MF_BYCOMMAND | (inference.pscreate ? MF_CHECKED : MF_UNCHECKED));
-		CheckMenuItem(menu, ID_32817, MF_BYCOMMAND | (inference.psexit ? MF_CHECKED : MF_UNCHECKED));
+		CheckMenuItem(menu, ID_32816, MF_BYCOMMAND | (interference.pscreate ? MF_CHECKED : MF_UNCHECKED));
+		CheckMenuItem(menu, ID_32817, MF_BYCOMMAND | (interference.psexit ? MF_CHECKED : MF_UNCHECKED));
 		CheckMenuItem(menu, ID_32818, MF_BYCOMMAND | (FailClosed ? MF_CHECKED : MF_UNCHECKED));
 	}
 
@@ -719,7 +735,7 @@ protected:
 			dialog::TaskDialog dlg;
 			dlg.owner(hwnd).title(text()).instruction(text()).content(std::format(L"{} {}",
 				DoesUserUsesChinese() ? L"版本" : L"Version",
-				L"1.2.0"
+				L"1.2.1"
 			)).icon(dialog::TaskDialog::Icon::Information).closable(true).add_button({
 				.id = 0x101,.text = DoesUserUsesChinese() ? L"打开项目主页" : L"Open Project Homepage"
 			}).common_buttons(TDCBF_CLOSE_BUTTON).show();
@@ -780,7 +796,8 @@ protected:
 				PROCESS_INFORMATION pi{};
 				auto exe = std::make_unique<WCHAR[]>(32768);
 				GetModuleFileNameW(NULL, exe.get(), 32768);
-				if (CreateProcessW(exe.get(), GetCommandLineW(), NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+				WCHAR cmd[] = L"App";
+				if (CreateProcessW(exe.get(), cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
 					CloseHandle(pi.hProcess);
 					CloseHandle(pi.hThread);
 				}
@@ -927,11 +944,11 @@ protected:
 			}
 			break;
 		case ID_32816:
-			inference.pscreate = !inference.pscreate;
+			interference.pscreate = !interference.pscreate;
 			updateMenuCheck();
 			break;
 		case ID_32817:
-			inference.psexit = !inference.psexit;
+			interference.psexit = !interference.psexit;
 			updateMenuCheck();
 			break;
 		case ID_32818:
@@ -1066,17 +1083,110 @@ protected:
 		}
 	}
 
+#pragma warning(disable: 6335)
 	void normalLaunch(std::wstring app) {
 		STARTUPINFOW si{}; PROCESS_INFORMATION pi{};
+		auto dir = std::filesystem::path(app).parent_path().wstring();
 		if (!CreateProcessW(app.c_str(), NULL, NULL, NULL, FALSE, CREATE_SUSPENDED | CREATE_NEW_CONSOLE |
 			CREATE_NEW_PROCESS_GROUP | CREATE_DEFAULT_ERROR_MODE, NULL,
-			std::filesystem::path(app).parent_path().wstring().c_str(), &si, &pi)) {
+			dir.c_str(), &si, &pi)) {
+			ErrorChecker err;
 			dialog::TaskDialog().owner(hwnd).title(L"Cannot Create Process").icon(dialog::TaskDialog::Icon::Error)
-				.instruction(ErrorChecker().message())
+				.instruction(err.message())
 				.content(app)
 				.show();
 			return;
 		}
+		customLaunchFinalize(pi);
+	}
+
+	void customLaunch() {
+		dialog::TaskDialog dlg;
+		std::wstring app, cmd, dir;
+		DWORD flags = CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP | CREATE_DEFAULT_ERROR_MODE;
+		auto escape = [](std::wstring text) {
+			return w32oop::util::str::operations::toReplaced(text, L"<", L"&lt;");
+		};
+		auto updateContent = [&] {
+			dlg.content(std::format(
+				L"Target Application: <a href=\"app\">{}</a>\n"
+				L"Or <a href=\"chooseapp\">Choose an application</a>\n"
+				L"Command line: <a href=\"cmd\">{}</a>\n"
+				L"Creation flags: <a href=\"flags\">{:#x}</a>\n"
+				L"Startup directory: <a href=\"dir\">{}</a>\n"
+				,
+				app.empty() ? L"(click to set)" : escape(app),
+				cmd.empty() ? L"(click to set)" : escape(cmd),
+				flags,
+				dir.empty() ? L"(click to set)" : escape(dir)
+			));
+			bool canContinue = (!app.empty() || !cmd.empty());
+			dlg.set_button_attributes(0x101, { .disabled = !canContinue });
+		};
+		dlg.onHyperlink([&](std::wstring link) -> bool {
+			if (link == L"app" || link == L"chooseapp") {
+				std::optional<std::wstring> value = link == L"app" ?
+					dialog::prompt(dlg.get_window_handle(), L"Please enter target application", app) : 
+					GetUserOpenFileName(dlg.get_window_handle());
+				if (value.has_value() && !value.value().empty()) {
+					app = value.value();
+					if (dir.empty()) try { dir = std::filesystem::path(app).parent_path().wstring(); } catch (...) {}
+					updateContent();
+				}
+			}
+			if (link == L"cmd") {
+				auto value = dialog::prompt(dlg.get_window_handle(), L"Please enter command line", cmd);
+				if (value.has_value()) {
+					cmd = value.value();
+					updateContent();
+				}
+			}
+			if (link == L"flags") {
+				auto value = dialog::prompt(dlg.get_window_handle(), L"Please enter flags", std::format(L"{:#x}", flags));
+				if (value.has_value()) try {
+					flags = std::stoul(value.value(), nullptr, 0);
+					updateContent();
+				}
+				catch (std::exception& exc) {
+					dialog::TaskDialog().owner(dlg.get_window_handle()).title(L"Error").instruction(L"Invalid Input")
+						.content(w32oop::util::str::converts::str_wstr(typeid(exc).name() + std::string(": ") + exc.what()))
+						.icon(TD_ERROR_ICON).common_buttons(TDCBF_CANCEL_BUTTON).show();
+				}
+			}
+			if (link == L"dir") {
+				auto value = dialog::prompt(dlg.get_window_handle(), L"Please enter startup directory", dir);
+				if (value.has_value()) {
+					dir = value.value();
+					updateContent();
+				}
+			}
+			return true;
+		});
+		dlg.owner(hwnd).title(L"Custom Launch Process").closable(true).instruction(L"Please complete the form")
+			.icon(dialog::TaskDialog::Icon::Question).common_buttons(TDCBF_CANCEL_BUTTON)
+			.add_button({ 0x101, L"Create Process", { .disabled = true } });
+		updateContent();
+		dlg.show();
+		if (dlg.nButton() != 0x101) return;
+
+		STARTUPINFOW si{}; PROCESS_INFORMATION pi{};
+		bool suspendIt = (flags & CREATE_SUSPENDED);
+		flags |= CREATE_SUSPENDED;
+		if (!CreateProcessW(app.empty() ? NULL : app.c_str(), cmd.empty() ? NULL : cmd.data(),
+			NULL, NULL, FALSE, flags, NULL,
+			dir.empty() ? NULL : dir.c_str(), &si, &pi)) {
+			ErrorChecker err;
+			dialog::TaskDialog().owner(hwnd).title(L"Cannot Create Process").icon(dialog::TaskDialog::Icon::Error)
+				.instruction(err.message())
+				.content(app)
+				.show();
+			return;
+		}
+		if (suspendIt) SuspendThread(pi.hThread);
+		customLaunchFinalize(pi);
+	}
+
+	void customLaunchFinalize(PROCESS_INFORMATION pi) {
 		addItem(psinfo{ .hProcess = pi.hProcess, .dwProcessId = pi.dwProcessId });
 		workdata work{};
 		work.type = work.AttachToProcess;
@@ -1110,7 +1220,7 @@ protected:
 		ev.preventDefault();
 		bool detailed = (ev.wParam);
 		if (detailed) {
-			alert(L"Not implemented", L"Error", TD_ERROR_ICON);
+			customLaunch();
 			return;
 		}
 		auto user2 = GetUserOpenFileName(hwnd);
@@ -1138,6 +1248,7 @@ protected:
 		try {
 			std::wstring t, buf;
 			auto selected = list.get_selected_items();
+			if (selected.empty()) return;
 			for (auto& i : selected) {
 				buf.clear();
 				for (auto& j : list.get_row(i).cells) {
@@ -1193,6 +1304,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
 					 _In_ LPWSTR    lpCmdLine,
 					 _In_ int       nCmdShow)
 {
+	UNREFERENCED_PARAMETER(hInstance);
 	UNREFERENCED_PARAMETER(hPrevInstance);
 
 	using namespace std;
@@ -1209,8 +1321,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
 	EnableDebugPrivilege();
 
 	//Window::set_default_font(L"TODO");
-
-	Window::set_accelerator(LoadAcceleratorsW(hInstance, MAKEINTRESOURCEW(IDC_PROCESSCREATIONANDEXITMONITOR)));
 
 	ProcessCreationAndExitMonitor_MainWindow app;
 #ifndef NDEBUG
