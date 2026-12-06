@@ -6,6 +6,7 @@
 #include "../../w32oop/w32use.hpp"
 #include "shellutil.hpp"
 #include "dbghlp.hpp"
+#include "hacked.hpp"
 #include <unordered_set>
 #include <filesystem>
 
@@ -329,15 +330,15 @@ protected:
 								}
 							}
 							HANDLE copiedProcess = nullptr;
-							if (!DuplicateHandle(GetCurrentProcess(),
+							if (!FuckDebuggerPresent(ev.dwProcessId) || !DuplicateHandle(GetCurrentProcess(),
 								ev.u.CreateProcessInfo.hProcess,
 								GetCurrentProcess(),
 								&copiedProcess,
 								0, FALSE, DUPLICATE_SAME_ACCESS)) {
 								if (FailClosed) {
 									if (TerminateProcess(ev.u.CreateProcessInfo.hProcess, 0xc0000142)) addEvent(
-										ev.dwProcessId, ev.dwThreadId, L"Cannot duplicate handle. This process has"
-										L" been killed because fail-closed is on");
+										ev.dwProcessId, ev.dwThreadId, L"Cannot open process or duplicate handle. This "
+										L"process has been killed because fail-closed is on");
 									else addEvent(ev.dwProcessId, ev.dwThreadId, L"Warning: This process is out of control");
 								}
 								break;
@@ -515,6 +516,7 @@ protected:
 						else {
 							debugging.push_back(i.content.ProcessId);
 							addEvent(i.content.ProcessId, INFINITE, L"Attached to process");
+							FuckDebuggerPresent(i.content.ProcessId);
 							if (i.content.ResumeAndCloseTheThreadAfterAttach) {
 								ResumeThread(i.content.ResumeAndCloseTheThreadAfterAttach);
 								CloseHandle(i.content.ResumeAndCloseTheThreadAfterAttach);
@@ -735,7 +737,7 @@ protected:
 			dialog::TaskDialog dlg;
 			dlg.owner(hwnd).title(text()).instruction(text()).content(std::format(L"{} {}",
 				DoesUserUsesChinese() ? L"版本" : L"Version",
-				L"1.2.1"
+				L"1.2.2"
 			)).icon(dialog::TaskDialog::Icon::Information).closable(true).add_button({
 				.id = 0x101,.text = DoesUserUsesChinese() ? L"打开项目主页" : L"Open Project Homepage"
 			}).common_buttons(TDCBF_CLOSE_BUTTON).show();

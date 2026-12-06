@@ -172,6 +172,7 @@
   <ItemGroup>
     <ClInclude Include="dbghlp.hpp" />
     <ClInclude Include="framework.h" />
+    <ClInclude Include="hacked.hpp" />
     <ClInclude Include="ProcessCreationAndExitMonitor.h" />
     <ClInclude Include="Resource.h" />
     <ClInclude Include="shellutil.hpp" />
