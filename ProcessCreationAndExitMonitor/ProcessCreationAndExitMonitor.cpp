@@ -69,40 +69,47 @@ protected:
 	}
 
 	Static text1;
-	Button button2, button3;
+	Button button2, button3, button4;
 
 	friend class ProcessCreationAndExitMonitor_MainWindow;
 
 	void onCreated() override {
 		layout1.orientation(LinearLayout::Orientation::Vertical);
-		layout1.define(layout).margin(10).gravityCenter();
+		layout1.define(layout).margin(10).width(300).gravityCenter();
 		
-		text1.set_parent(hwnd);
-		text1.create(L"No process has been attached", 300, 1, 0, 0, text1.STYLE | SS_CENTER | SS_CENTERIMAGE);
+		text1.create(this, L"No process has been attached", 1, 1, 0, 0, text1.STYLE | SS_CENTER | SS_CENTERIMAGE);
 		layout.define(text1)
 			.constraintStart_toStartOf(nullptr).constraintTop_toTopOf(nullptr).constraintEnd_toEndOf(nullptr)
-			.width(layout.WRAP_CONTENT).height(30);
+			.width(layout.MATCH_CONSTRAINT).height(30);
 
-		button2.set_parent(hwnd);
-		button2.create(L"Create new process", 300, 1);
+		button2.create(this, L"Create new process");
 		layout.define(button2)
 			.constraintStart_toStartOf(nullptr).constraintTop_toBottomOf(text1).constraintEnd_toEndOf(nullptr)
-			.width(layout.WRAP_CONTENT).height(30).marginTop(10);
+			.width(layout.MATCH_CONSTRAINT).height(30).marginTop(10);
 
-		button3.set_parent(hwnd);
-		button3.create(L"Attach to an existing process", 300, 1);
-		layout.define(button3)
+		button4.create(this, L"Create custom process");
+		layout.define(button4)
 			.constraintStart_toStartOf(nullptr).constraintTop_toBottomOf(button2).constraintEnd_toEndOf(nullptr)
-			.width(layout.WRAP_CONTENT).height(30).marginTop(10);
+			.width(layout.MATCH_CONSTRAINT).height(30).marginTop(10);
+
+		button3.create(this, L"Attach to an existing process");
+		layout.define(button3)
+			.constraintStart_toStartOf(nullptr).constraintTop_toBottomOf(button4).constraintEnd_toEndOf(nullptr)
+			.width(layout.MATCH_CONSTRAINT).height(30).marginTop(10);
 
 		if (DoesUserUsesChinese()) {
 			text1.text(L"未附加任何进程");
 			button2.text(L"创建新的进程");
+			button4.text(L"创建自定义进程");
 			button3.text(L"附加到现有的进程");
 		}
 
 		button2.onClick([this](EventData&) {
 			PostMessageW(GetParent(hwnd), MYWM_CREATE_PROCESS, 0, 0);
+		});
+
+		button4.onClick([this](EventData&) {
+			PostMessageW(GetParent(hwnd), MYWM_CREATE_PROCESS, 1, 0);
 		});
 
 		button3.onClick([this](EventData&) {
@@ -478,7 +485,7 @@ protected:
 						if (true) {
 							auto r = std::find_if(debugging.begin(), debugging.end(), [&i](const DWORD& item) {
 								return item == i.content.ProcessId;
-							});
+								});
 							if (r != debugging.end()) {
 								// already attached
 								addEvent(i.content.ProcessId, INFINITE, L"Already attached to the process. "
@@ -489,8 +496,17 @@ protected:
 								}
 								break;
 							}
-						}
-						if (!DebugActiveProcess2(i.content.ProcessId)) {
+							if (DebugActiveProcess2(i.content.ProcessId)) {
+								debugging.push_back(i.content.ProcessId);
+								if (FuckDebuggerPresent(i.content.ProcessId)) {
+									addEvent(i.content.ProcessId, INFINITE, L"Attached to process");
+									if (i.content.ResumeAndCloseTheThreadAfterAttach) {
+										ResumeThread(i.content.ResumeAndCloseTheThreadAfterAttach);
+										CloseHandle(i.content.ResumeAndCloseTheThreadAfterAttach);
+									}
+									break;
+								}
+							}
 							ErrorChecker err;
 							{
 								std::lock_guard gg(itemsLock);
@@ -500,7 +516,7 @@ protected:
 										return true;
 									}
 									return false;
-								});
+									});
 								post(MYWM_FULLUPDATE);
 							}
 							showMsgAsync(hwnd, err.message().c_str(), L"Cannot Attach To Process", MB_ICONERROR);
@@ -510,15 +526,6 @@ protected:
 								if (i.content.KillIfFail)
 									TerminateThread(i.content.ResumeAndCloseTheThreadAfterAttach, 1);
 #pragma warning(pop)
-								CloseHandle(i.content.ResumeAndCloseTheThreadAfterAttach);
-							}
-						}
-						else {
-							debugging.push_back(i.content.ProcessId);
-							addEvent(i.content.ProcessId, INFINITE, L"Attached to process");
-							FuckDebuggerPresent(i.content.ProcessId);
-							if (i.content.ResumeAndCloseTheThreadAfterAttach) {
-								ResumeThread(i.content.ResumeAndCloseTheThreadAfterAttach);
 								CloseHandle(i.content.ResumeAndCloseTheThreadAfterAttach);
 							}
 						}
@@ -737,7 +744,7 @@ protected:
 			dialog::TaskDialog dlg;
 			dlg.owner(hwnd).title(text()).instruction(text()).content(std::format(L"{} {}",
 				DoesUserUsesChinese() ? L"版本" : L"Version",
-				L"1.2.2"
+				L"1.2.3"
 			)).icon(dialog::TaskDialog::Icon::Information).closable(true).add_button({
 				.id = 0x101,.text = DoesUserUsesChinese() ? L"打开项目主页" : L"Open Project Homepage"
 			}).common_buttons(TDCBF_CLOSE_BUTTON).show();
