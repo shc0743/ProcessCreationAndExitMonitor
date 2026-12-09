@@ -1,5 +1,6 @@
 ﻿#pragma once
 #include "framework.h"
+#include "ntapi.hpp"
 #include <DbgHelp.h>
 #include <memory>
 #include <functional>
@@ -32,34 +33,17 @@ static BOOL EnableDebugPrivilege() {
 }
 
 namespace {
-	using NtQueryInformationProcess_t = NTSTATUS(NTAPI*)(
-		HANDLE,
-		ULONG,
-		PVOID,
-		ULONG,
-		PULONG
-		);
-
-	using NtSetInformationProcess_t = NTSTATUS(NTAPI*)(
-		HANDLE,
-		ULONG,
-		PVOID,
-		ULONG
-		);
-
 	constexpr ULONG ProcessDebugFlags = 0x1F;
 	constexpr ULONG PROCESS_DEBUG_INHERIT = 0x00000001;
 
 	NTSTATUS SetDebugInherit(HANDLE hProcess, bool inherit) {
 		static const auto NtQueryInformationProcess =
 			reinterpret_cast<NtQueryInformationProcess_t>(
-				GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
-					"NtQueryInformationProcess"));
+				GetProcAddress(GetModuleHandleW(L"ntdll.dll"), nqip));
 
 		static const auto NtSetInformationProcess =
 			reinterpret_cast<NtSetInformationProcess_t>(
-				GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
-					"NtSetInformationProcess"));
+				GetProcAddress(GetModuleHandleW(L"ntdll.dll"), nsip));
 
 		if (!NtQueryInformationProcess || !NtSetInformationProcess)
 			return static_cast<NTSTATUS>(0xC000007A);

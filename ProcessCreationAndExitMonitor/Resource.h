@@ -12,6 +12,7 @@
 #define IDI_SMALL                       108
 #define IDC_PROCESSCREATIONANDEXITMONITOR 109
 #define IDR_MAINFRAME                   128
+#define IDR_BIN1                        129
 #define ID_32771                        32771
 #define ID_32772                        32772
 #define ID_32773                        32773
@@ -42,6 +43,13 @@
 #define ID_32816                        32816
 #define ID_32817                        32817
 #define ID_32818                        32818
+#define ID_32819                        32819
+#define ID_32820                        32820
+#define ID_32823                        32823
+#define ID_32826                        32826
+#define ID_Menu                         32827
+#define ID_32828                        32828
+#define ID_32829                        32829
 #define IDC_STATIC                      -1
 
 // Next default values for new objects
@@ -49,8 +57,8 @@
 #ifdef APSTUDIO_INVOKED
 #ifndef APSTUDIO_READONLY_SYMBOLS
 #define _APS_NO_MFC                     1
-#define _APS_NEXT_RESOURCE_VALUE        129
-#define _APS_NEXT_COMMAND_VALUE         32819
+#define _APS_NEXT_RESOURCE_VALUE        130
+#define _APS_NEXT_COMMAND_VALUE         32830
 #define _APS_NEXT_CONTROL_VALUE         1000
 #define _APS_NEXT_SYMED_VALUE           110
 #endif

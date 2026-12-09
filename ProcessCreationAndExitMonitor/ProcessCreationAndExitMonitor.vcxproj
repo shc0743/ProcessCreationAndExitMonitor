@@ -173,6 +173,7 @@
     <ClInclude Include="dbghlp.hpp" />
     <ClInclude Include="framework.h" />
     <ClInclude Include="hacked.hpp" />
+    <ClInclude Include="ntapi.hpp" />
     <ClInclude Include="ProcessCreationAndExitMonitor.h" />
     <ClInclude Include="Resource.h" />
     <ClInclude Include="shellutil.hpp" />
@@ -180,6 +181,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="external_w32oop.cpp" />
+    <ClCompile Include="ntapi_impl.cpp" />
     <ClCompile Include="ProcessCreationAndExitMonitor.cpp" />
   </ItemGroup>
   <ItemGroup>
@@ -191,6 +193,12 @@
   </ItemGroup>
   <ItemGroup>
     <Manifest Include="..\app.manifest" />
+  </ItemGroup>
+  <ItemGroup>
+    <Text Include="..\CREDITS.TXT" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="..\Credits_encrypted.bin" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

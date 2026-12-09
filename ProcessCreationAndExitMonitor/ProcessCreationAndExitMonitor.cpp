@@ -8,6 +8,7 @@
 #include "dbghlp.hpp"
 #include "hacked.hpp"
 #include <unordered_set>
+#include <shared_mutex>
 #include <filesystem>
 
 #pragma comment(linker, "\"/manifestdependency:type='win32' \
@@ -26,7 +27,7 @@ static bool DoesUserUsesChinese() {
 }
 
 static std::wstring GetFilePathByHandle(HANDLE hFile, DWORD dwFlags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS) {
-	if (hFile == INVALID_HANDLE_VALUE) return {};
+	if (hFile == INVALID_HANDLE_VALUE || !hFile) return {};
 
 	DWORD needed = GetFinalPathNameByHandleW(hFile, nullptr, 0, dwFlags);
 	if (needed == 0) return {};
@@ -39,16 +40,101 @@ static std::wstring GetFilePathByHandle(HANDLE hFile, DWORD dwFlags = FILE_NAME_
 	return path;
 }
 
+static bool LoadResToString(
+	DWORD dwResName, std::wstring lpResType, std::string& outData, HMODULE hInst
+) {
+	HMODULE hInstance = hInst ? hInst : GetModuleHandle(NULL);
+
+	HRSRC hResID = ::FindResourceW(
+		hInstance, MAKEINTRESOURCEW(dwResName), lpResType.c_str());
+	if (!hResID) return false;
+
+	HGLOBAL hRes = ::LoadResource(hInstance, hResID);
+	if (!hRes) return false;
+
+	LPVOID pRes = ::LockResource(hRes);
+	if (pRes == NULL) return false;
+
+	DWORD dwResSize = ::SizeofResource(hInstance, hResID);
+	if (dwResSize == 0) {
+		outData.clear();
+		return true;
+	}
+
+	outData.assign(static_cast<const char*>(pRes), dwResSize);
+	return true;
+}
+
+static void showMsgAsync(HWND hwnd2, std::wstring text, std::wstring title, UINT flags) {
+	struct metablock {
+		HWND hwnd;
+		UINT flags;
+		SIZE_T cbtext, cbtitle;
+	};
+	metablock m{};
+	m.hwnd = hwnd2;
+	m.flags = flags;
+	m.cbtext = text.size() * sizeof(WCHAR);
+	m.cbtitle = title.size() * sizeof(WCHAR);
+	LPBYTE mem = (LPBYTE)VirtualAlloc(0, SIZE_T(sizeof(m) + m.cbtext + m.cbtitle),
+		MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+	if (!mem) return;
+	memcpy(mem, &m, sizeof(m));
+	memcpy(mem + sizeof(m), text.data(), m.cbtext);
+	memcpy(mem + sizeof(m) + m.cbtext, title.data(), m.cbtitle);
+	try {
+		std::thread([](LPBYTE data) {
+			metablock* m = (metablock*)data;
+			std::wstring text(LPCWSTR(data + sizeof(metablock)), m->cbtext / sizeof(WCHAR));
+			std::wstring title(LPCWSTR(data + sizeof(metablock) + m->cbtext), m->cbtitle / sizeof(WCHAR));
+
+			MessageBoxW(m->hwnd, text.c_str(), title.c_str(), m->flags);
+
+			VirtualFree(data, 0, MEM_RELEASE);
+		}, mem).detach();
+	}
+	catch (...) {
+		VirtualFree(mem, 0, MEM_RELEASE);
+		throw;
+	}
+}
+
+namespace {
+	static BOOL CALLBACK QuitAppHelper(HWND hWnd, LPARAM lParam) {
+		static DWORD mypid = GetCurrentProcessId();
+		DWORD pid = 0;
+		GetWindowThreadProcessId(hWnd, &pid);
+		if (pid == mypid && !GetParent(hWnd)) {
+			((std::vector<HWND>*)lParam)->push_back(hWnd);
+		}
+		return TRUE;
+	}
+}
+static void QuitApp() {
+	std::vector<HWND> res;
+	EnumWindows(QuitAppHelper, (LPARAM)(LPVOID)(&res));
+	for (auto& i : res) PostMessageW(i, WM_CLOSE, 0, 0);
+}
+
 
 // app internal
 constexpr UINT MYWM_CONFIRM_EXIT = WM_USER + 0x100 + 0x1;
-constexpr UINT MYWM_PASTE_RUN = WM_USER + 0x100 + 0x2;
-constexpr UINT MYWM_COPY_SELECTED_EVENTS = WM_USER + 0x100 + 0x3;
+constexpr UINT MYWM_FORCE_EXIT_INSTANCE = WM_USER + 0x100 + 0x2;
+constexpr UINT MYWM_PASTE_RUN = WM_USER + 0x100 + 0x3;
+constexpr UINT MYWM_COPY_SELECTED_EVENTS = WM_USER + 0x100 + 0x4;
+constexpr UINT MYWM_SHOW_CREDITS = WM_USER + 0x100 + 0x5;
 // app cross
 constexpr UINT MYWM_FULLUPDATE = WM_USER + 0x200 + 0x1;
 constexpr UINT MYWM_INFOUPDATE = WM_USER + 0x200 + 0x2;
 constexpr UINT MYWM_CREATE_PROCESS = WM_USER + 0x200 + 0x3;
 constexpr UINT MYWM_ATTACH_PROCESS = WM_USER + 0x200 + 0x4;
+
+
+static std::array<HANDLE, 64> appInstances;
+static std::shared_mutex appInstancesLock;
+static std::vector<HANDLE> deadInstances;
+static std::shared_mutex deadInstancesLock;
+static std::atomic<bool> DoNotAskAgainForUserWantsToQuit = false;
 
 
 class ProcessCreationAndExitMonitor_MainWindow;
@@ -121,8 +207,8 @@ protected:
 
 class ProcessCreationAndExitMonitor_MainWindow : public Window {
 public:
-	ProcessCreationAndExitMonitor_MainWindow() : Window(L"Process Creation And Exit Monitor", 
-		640, 480, 0, 0, WS_OVERLAPPEDWINDOW, WS_EX_CONTROLPARENT) {
+	ProcessCreationAndExitMonitor_MainWindow(size_t slotId) : Window(L"Process Creation And Exit Monitor", 
+		640, 480, 0, 0, WS_OVERLAPPEDWINDOW, WS_EX_CONTROLPARENT), m_mySlot(slotId) {
 		InitializeSRWLock(&EventsListLock);
 	}
 
@@ -131,6 +217,8 @@ public:
 	}
 
 protected:
+	size_t m_mySlot = 0;
+
 	struct psinfo {
 		HANDLE hProcess;
 		DWORD dwProcessId;
@@ -145,7 +233,7 @@ protected:
 	struct workdata {
 		enum WorkType {
 			Unknown,
-			ExitProcess,
+			ExitProcess, // deprecated: only keep for compatibility Reason
 			AttachToProcess,
 			DetachFromProcess,
 			ForceDetachKillProcess,
@@ -204,43 +292,10 @@ protected:
 		update();
 
 		worker = std::thread([this] (const EventObject* stopEvent, EventObject* workEvent) {
-			SetThreadDescription(GetCurrentThread(), L"Worker Thread");
+			SetThreadDescription(GetCurrentThread(), (L"Worker Thread " + std::to_wstring(m_mySlot)).c_str());
 			auto strBuffer = std::make_unique<uint8_t[]>(65538);
 			DEBUG_EVENT ev{};
 			HANDLE eventsToWait[10]{};
-			auto showMsgAsync = [](HWND hwnd2, std::wstring text, std::wstring title, UINT flags) {
-				struct metablock {
-					HWND hwnd;
-					UINT flags;
-					SIZE_T cbtext, cbtitle;
-				};
-				metablock m{};
-				m.hwnd = hwnd2;
-				m.flags = flags;
-				m.cbtext = text.size() * sizeof(WCHAR);
-				m.cbtitle = title.size() * sizeof(WCHAR);
-				LPBYTE mem = (LPBYTE)VirtualAlloc(0, SIZE_T(sizeof(m) + m.cbtext + m.cbtitle),
-					MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-				if (!mem) return;
-				memcpy(mem, &m, sizeof(m));
-				memcpy(mem + sizeof(m), text.data(), m.cbtext);
-				memcpy(mem + sizeof(m) + m.cbtext, title.data(), m.cbtitle);
-				try {
-					std::thread([](LPBYTE data) {
-						metablock* m = (metablock*)data;
-						std::wstring text(LPCWSTR(data + sizeof(metablock)), m->cbtext / sizeof(WCHAR));
-						std::wstring title(LPCWSTR(data + sizeof(metablock) + m->cbtext), m->cbtitle / sizeof(WCHAR));
-
-						MessageBoxW(m->hwnd, text.c_str(), title.c_str(), m->flags);
-
-						VirtualFree(data, 0, MEM_RELEASE);
-					}, mem).detach();
-				}
-				catch (...) {
-					VirtualFree(mem, 0, MEM_RELEASE);
-					throw;
-				}
-			};
 			std::vector<DWORD> debugging;
 			while (!stopEvent->signaled()) {
 				DWORD dwContinueStatus = DBG_CONTINUE; // exception continuation 
@@ -479,7 +534,8 @@ protected:
 					// process work
 					for (auto& i : cache) switch (i.type) {
 					case workdata::ExitProcess:
-						ExitProcess(i.content.ExitCode);
+						//ExitProcess(i.content.ExitCode);
+						post(MYWM_FORCE_EXIT_INSTANCE);
 						break;
 					case workdata::AttachToProcess:
 						if (true) {
@@ -516,7 +572,7 @@ protected:
 										return true;
 									}
 									return false;
-									});
+								});
 								post(MYWM_FULLUPDATE);
 							}
 							showMsgAsync(hwnd, err.message().c_str(), L"Cannot Attach To Process", MB_ICONERROR);
@@ -656,8 +712,10 @@ protected:
 		WINDOW_add_handler(WM_QUERYENDSESSION, [this](EventData&) { destroy(); });
 		WINDOW_add_handler(WM_DROPFILES, onDropFiles);
 		WINDOW_add_handler(MYWM_CONFIRM_EXIT, onConfirmExit);
+		WINDOW_add_handler(MYWM_FORCE_EXIT_INSTANCE, [this](EventData&) { stopEvent.set(); destroy(); });
 		WINDOW_add_handler(MYWM_PASTE_RUN, onPasteRun);
 		WINDOW_add_handler(MYWM_COPY_SELECTED_EVENTS, onCopySelectedEvents);
+		WINDOW_add_handler(MYWM_SHOW_CREDITS, onShowCredits);
 		WINDOW_add_handler(MYWM_FULLUPDATE, [this](EventData&) { updateInfo(); doLayout(); update(); });
 		WINDOW_add_handler(MYWM_INFOUPDATE, [this](EventData&) { updateInfo(); });
 		WINDOW_add_handler(MYWM_CREATE_PROCESS, onMyCreateProcess);
@@ -744,19 +802,27 @@ protected:
 			dialog::TaskDialog dlg;
 			dlg.owner(hwnd).title(text()).instruction(text()).content(std::format(L"{} {}",
 				DoesUserUsesChinese() ? L"版本" : L"Version",
-				L"1.2.3"
+				L"1.3.0"
 			)).icon(dialog::TaskDialog::Icon::Information).closable(true).add_button({
 				.id = 0x101,.text = DoesUserUsesChinese() ? L"打开项目主页" : L"Open Project Homepage"
-			}).common_buttons(TDCBF_CLOSE_BUTTON).show();
+			}).add_button({
+				.id = 0x102,.text = DoesUserUsesChinese() ? L"开放源代码许可" : L"Open Source Licenses"
+			}).common_buttons(TDCBF_CLOSE_BUTTON).use_command_links().show();
 			if (dlg.nButton() == 0x101) {
 				wchar_t page[] = L"kwwsv=22jlwkxe1frp2vkf3:762SurfhvvFuhdwlrqDqgH{lwPrqlwru";
 				for (size_t i = 0; page[i]; ++i) page[i] -= 3;
 				ShellExecuteW(hwnd, L"open", page, NULL, NULL, SW_NORMAL);
 			}
+			if (dlg.nButton() == 0x102) {
+				post(MYWM_SHOW_CREDITS, 0);
+			}
 		}
 			break;
 		case IDM_EXIT:
 			close();
+			break;
+		case ID_32823:
+			QuitApp();
 			break;
 		case ID_32771:
 		case ID_32772:
@@ -798,9 +864,16 @@ protected:
 		case ID_32794:
 			post(MYWM_PASTE_RUN);
 			break;
-		case ID_32781:
-			if (confirm(DoesUserUsesChinese() ? L"是否确定新建应用程序的实例？" : L"Are you sure "
+		case ID_32820:
+			if (newInstanceConfirm(DoesUserUsesChinese() ? L"是否确定新建应用程序的实例？" : L"Are you sure "
 				L"you want to create a new instance of this application?")) {
+				std::shared_lock gg(appInstancesLock);
+				SetEvent(appInstances[0]);
+			}
+			break;
+		case ID_32781:
+			if (newInstanceConfirm(DoesUserUsesChinese() ? L"是否确定在单独的地址空间中新建应用程序的实例？" : L"A"
+				L"re you sure you want to create a new instance of this application in a new address space?")) {
 				STARTUPINFOW si{}; GetStartupInfoW(&si);
 				PROCESS_INFORMATION pi{};
 				auto exe = std::make_unique<WCHAR[]>(32768);
@@ -964,6 +1037,18 @@ protected:
 			FailClosed = !FailClosed;
 			updateMenuCheck();
 			break;
+		case ID_32826:
+			post(MYWM_SHOW_CREDITS, 0);
+			break;
+		case ID_32828:
+			post(MYWM_SHOW_CREDITS, 1);
+			break;
+		case ID_32829:
+			if (auto value = prompt(DoesUserUsesChinese() ? L"请输入名称" : L"Please input name", text(),
+				DoesUserUsesChinese() ? L"为窗口命名" : L"Name the window")) {
+				text(value.value_or(L""));
+			}
+			break;
 		default: return;
 		}
 		ev.preventDefault();
@@ -997,6 +1082,17 @@ protected:
 				list_processes_under_control.resize(client_rect());
 			}
 		}
+	}
+
+	bool newInstanceConfirm(std::wstring c) {
+		if (DoNotAskAgainForUserWantsToQuit) return true;
+		dialog::TaskDialog dlg;
+		dlg.owner(hwnd).content(c).title(text()).icon(dialog::TaskDialog::Icon::Question)
+			.common_buttons(TDCBF_YES_BUTTON | TDCBF_NO_BUTTON).closable()
+			.checkbox_text(DoesUserUsesChinese() ? L"不再询问(&A)" : L"Do not &ask again").show();
+		if (dlg.nButton() != IDYES) return false;
+		if (dlg.checked()) DoNotAskAgainForUserWantsToQuit = true;
+		return true;
 	}
 
 	void nukeAllSession(bool nukeAndDie = false) {
@@ -1073,9 +1169,10 @@ protected:
 			.instruction(DoesUserUsesChinese() ? L"仍然有正在被附加的应用程序。请选择它们的处理方法。" :
 				L"There are still attached processes. Please select how do you want to deal with them.").content(
 					DoesUserUsesChinese() ? L"点击「拆离」以拆离它们，然后退出。\n点击「强制拆离」以强制拆离它们，然后"
-					"退出。\n点击「取消」以继续使用应用程序。\n点击「关闭」以强制关闭应用程序。" : L"Click \"Detach\" "
-					"to detach them, then exit.\nClick \"Force Detach\" to force detach them, then exit.\nClick \""
-					"Cancel\" to continue using the application.\nClick \"Close\" to force close the application.")
+					"退出。\n点击「取消」以继续使用应用程序。\n点击「关闭」以强制关闭应用程序（危险）。" : L"Click \"D"
+					"etach\" to detach them, then exit.\nClick \"Force Detach\" to force detach them, then exit.\n"
+					"Click \"Cancel\" to continue using the application.\nClick \"Close\" to force close the appli"
+					"cation (dangerous).")
 			.common_buttons(TDCBF_CLOSE_BUTTON | TDCBF_CANCEL_BUTTON)
 			.add_button({ .id = 0x101, .text = DoesUserUsesChinese() ? L"拆离" : L"Detach" })
 			.add_button({ .id = 0x102, .text = DoesUserUsesChinese() ? L"强制拆离" : L"Force Detach" })
@@ -1306,7 +1403,120 @@ protected:
 		text(std::format(L"[{}] - {}", saveFilePath, sysTitleSuffix));
 		alert(L"Saved");
 	}
+
+	void onShowCredits(EventData& ev) {
+		ev.preventDefault();
+		bool showLicense = ev.wParam;
+		if (showLicense) {
+			dialog::TaskDialog().owner(hwnd).title(text()).instruction(L"License is active")
+				.content(L"License type: Free\nValid until: N/A").icon(TD_INFORMATION_ICON).show();
+			return;
+		}
+		std::string str;
+		if (!LoadResToString(IDR_BIN1, L"BIN", str, NULL)) {
+			alert(L"Cannot load resource! The file is corrupted. Please reinstall this application.",
+				L"Fatal Error", TD_ERROR_ICON);
+			TerminateProcess(GetCurrentProcess(), ERROR_FILE_CORRUPT);
+			return;
+		}
+		str = w32oop::util::caesar::es(str, 82);
+		class ShowCredits : public Window {
+		public:
+			ShowCredits(HWND owner) : Window(L"Credits", 600, 400, 0, 0, WS_POPUP | WS_CAPTION | WS_SYSMENU |
+				WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX, 0, NULL, owner) {}
+		protected:
+			Edit text;
+			ConstraintLayout layout;
+			void setup_event_handlers() override {
+				setLayoutManager(&layout);
+			}
+			void onCreated() override {
+				text.create(this, L"", 1, 1, 0, 0, Edit::STYLE | ES_MULTILINE | WS_HSCROLL | WS_VSCROLL |
+					ES_AUTOHSCROLL | ES_AUTOVSCROLL | ES_WANTRETURN | ES_READONLY);
+				text.remove_style_ex(WS_EX_CLIENTEDGE);
+				text.font(Font(L"Consolas"));
+				layout.define(text).matchConstraint()
+					.constraintStart_toStartOf(nullptr)
+					.constraintEnd_toEndOf(nullptr)
+					.constraintTop_toTopOf(nullptr)
+					.constraintBottom_toBottomOf(nullptr);
+				EnableWindow(GetParent(hwnd), FALSE);
+			}
+			void onDestroy() override {
+				EnableWindow(GetParent(hwnd), TRUE);
+			}
+		public:
+			void setContent(std::wstring content) {
+				text.text(std::move(content));
+			}
+		} creditsWindow(hwnd);
+		creditsWindow.create();
+		creditsWindow.center();
+		creditsWindow.setContent(w32oop::util::str::encodings::utf8_utf16(str));
+		creditsWindow.show();
+		creditsWindow.run(&creditsWindow);
+		focus();
+	}
 };
+
+struct AppMainWrapperType {
+	size_t slotId = 0;
+	std::optional<std::vector<std::wstring>> files;
+};
+
+static int AppMain(AppMainWrapperType data) {
+	SetThreadDescription(GetCurrentThread(), (L"Graphics User Interface Thread " + std::to_wstring(data.slotId)).c_str());
+	ProcessCreationAndExitMonitor_MainWindow app(data.slotId);
+	app.create();
+	app.set_main_window();
+	app.center();
+	app.show();
+	return app.run();
+}
+
+static unsigned __stdcall AppMainWrapper(void* data) {
+	if (!data) return 1;
+	auto typedData = (AppMainWrapperType*)data;
+	size_t sid = typedData->slotId;
+	w32oop::util::RAIIHelper makeSureDeleted([typedData] { delete typedData; });
+	auto ret = (unsigned)AppMain(*typedData);
+	{
+		HANDLE myHandle;
+		std::unique_lock gg(appInstancesLock);
+		myHandle = appInstances[sid];
+		appInstances[sid] = 0;
+		std::unique_lock gg2(deadInstancesLock);
+		deadInstances.push_back(myHandle);
+	}
+	return ret;
+}
+
+/// <summary>
+/// Create new application instance. 
+/// </summary>
+/// <returns>Returns the slot identifier if success, returns 0 if fail.</returns>
+static size_t NewApp() {
+	// find a valid slot
+	std::unique_lock gg(appInstancesLock);
+	size_t n = 0;
+	for (auto& i : appInstances) {
+		if (i) {
+			++n;
+			continue;
+		}
+		AppMainWrapperType* data = new AppMainWrapperType;
+		data->slotId = n;
+		data->files = std::nullopt;
+		HANDLE hThread = (HANDLE)_beginthreadex(0, 0, AppMainWrapper, data, 0, 0);
+		if (!hThread) {
+			delete data;
+			return 0;
+		}
+		i = hThread;
+		return n;
+	}
+	return 0;
+}
 
 int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
 					 _In_opt_ HINSTANCE hPrevInstance,
@@ -1315,6 +1525,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
 {
 	UNREFERENCED_PARAMETER(hInstance);
 	UNREFERENCED_PARAMETER(hPrevInstance);
+	UNREFERENCED_PARAMETER(nCmdShow);
 
 	using namespace std;
 	if (lpCmdLine == L"/wait"s) {
@@ -1325,20 +1536,65 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
 		}
 	}
 
-	SetThreadDescription(GetCurrentThread(), L"Graphics User Interface Thread");
+	SetThreadDescription(GetCurrentThread(), L"Orchestrator Thread");
 
 	EnableDebugPrivilege();
 
 	//Window::set_default_font(L"TODO");
-
-	ProcessCreationAndExitMonitor_MainWindow app;
 #ifndef NDEBUG
-	app.set_global_option(app.Option_DebugMode, 1);
+	Window::set_global_option(app.Option_DebugMode, 1);
 #endif
-	app.create();
-	app.set_main_window();
-	app.center();
-	app.show(nCmdShow);
-	return app.run();
+
+	auto k32 = LoadLibraryW(L"kernel32.dll");
+	if (!k32) return GetLastError();
+	auto tt = (decltype(&TerminateThread))GetProcAddress(k32, "TerminateThread");
+	if (!tt) return GetLastError();
+
+	appInstances[0] = CreateEventW(NULL, FALSE, FALSE, NULL);
+	if (!appInstances[0]) return GetLastError();
+
+	NewApp();
+
+	// Main loop
+	while (true) {
+		std::vector<HANDLE> validObjects, invalidObjects;
+		validObjects.reserve(64);
+		{
+			std::shared_lock gg(appInstancesLock);
+			std::unique_lock gg2(deadInstancesLock);
+			for (auto& i : appInstances) if (i) validObjects.push_back(i);
+			std::swap(invalidObjects, deadInstances);
+		}
+		for (auto& i : invalidObjects) {
+			if (WAIT_TIMEOUT == WaitForSingleObject(i, 30000)) {
+				// should never reach this
+				tt(i, 1);
+			}
+			CloseHandle(i);
+		}
+		if (validObjects.size() < 2) break;
+		auto result = WaitForMultipleObjects((DWORD)validObjects.size(), validObjects.data(), FALSE, INFINITE);
+		if (result == WAIT_OBJECT_0) {
+			// Create new app event
+			if (!NewApp()) {
+				showMsgAsync(NULL, DoesUserUsesChinese() ? L"无法在当前地址空间内创建更多应用程序的实例。请尝试在新的"
+					"地址空间内创建实例。" : L"Cannot create more instances in the current address space. Please try"
+					" to create instances in a new address space.", L"Error", MB_ICONERROR);
+			}
+		}
+		SleepEx(10, TRUE);
+	}
+
+	// All other instances are dead
+	{
+		std::unique_lock gg2(deadInstancesLock);
+		for (auto& i : deadInstances) CloseHandle(i);
+		deadInstances.clear();
+	}
+
+	CloseHandle(appInstances[0]);
+	appInstances[0] = NULL;
+
+	return 0;
 }
 

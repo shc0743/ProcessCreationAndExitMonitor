@@ -36,12 +36,18 @@
     <ClInclude Include="hacked.hpp">
       <Filter>头文件</Filter>
     </ClInclude>
+    <ClInclude Include="ntapi.hpp">
+      <Filter>头文件</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="ProcessCreationAndExitMonitor.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
     <ClCompile Include="external_w32oop.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="ntapi_impl.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
   </ItemGroup>
@@ -62,5 +68,15 @@
     <Manifest Include="..\app.manifest">
       <Filter>资源文件</Filter>
     </Manifest>
+  </ItemGroup>
+  <ItemGroup>
+    <Text Include="..\CREDITS.TXT">
+      <Filter>资源文件</Filter>
+    </Text>
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="..\Credits_encrypted.bin">
+      <Filter>资源文件</Filter>
+    </None>
   </ItemGroup>
 </Project>
