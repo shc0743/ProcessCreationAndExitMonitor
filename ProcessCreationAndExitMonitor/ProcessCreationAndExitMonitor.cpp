@@ -134,7 +134,21 @@ static std::array<HANDLE, 64> appInstances;
 static std::shared_mutex appInstancesLock;
 static std::vector<HANDLE> deadInstances;
 static std::shared_mutex deadInstancesLock;
-static std::atomic<bool> DoNotAskAgainForUserWantsToQuit = false;
+static std::atomic<bool> DoNotAskAgainForUserWantsToNewInstance = false;
+
+
+class SettingsFactory {
+	std::wstring appid;
+public:
+	SettingsFactory(std::wstring appid) : appid(appid) {}
+
+public:
+	RegistryKey work() {
+		return RegistryKey(HKEY_CURRENT_USER).create(L"Software\\" + appid);
+	}
+};
+
+static SettingsFactory appSettings(APPID);
 
 
 class ProcessCreationAndExitMonitor_MainWindow;
@@ -202,6 +216,11 @@ protected:
 			PostMessageW(GetParent(hwnd), MYWM_ATTACH_PROCESS, 0, 0);
 		});
 	}
+
+public:
+	void focus() {
+		button2.focus();
+	}
 };
 
 
@@ -216,8 +235,14 @@ public:
 		return LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDI_PROCESSCREATIONANDEXITMONITOR));
 	}
 
+	void focus() {
+		placeholder_panel.focus();
+	}
+
 protected:
 	size_t m_mySlot = 0;
+
+	RegistryKey settings;
 
 	struct psinfo {
 		HANDLE hProcess;
@@ -268,6 +293,7 @@ protected:
 	} interference;
 
 	void onCreated() override {
+		settings = appSettings.work().create(L"Settings");
 		sysTitleSuffix = L"Process Creation And Exit Monitor";
 
 		SetMenu(hwnd, LoadMenuW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDC_PROCESSCREATIONANDEXITMONITOR)));
@@ -695,12 +721,16 @@ protected:
 			updateMenuCheck();
 		}, HotKeyOptions::Windowed);
 
+		applySettings();
+
+		updateInfo();
 		updateMenuCheck();
 	}
 
 	void onDestroy() override {
 		stopEvent.set();
 		if (worker.joinable()) worker.join();
+		saveSettings();
 	}
 
 	void setup_event_handlers() override {
@@ -720,6 +750,38 @@ protected:
 		WINDOW_add_handler(MYWM_INFOUPDATE, [this](EventData&) { updateInfo(); });
 		WINDOW_add_handler(MYWM_CREATE_PROCESS, onMyCreateProcess);
 		WINDOW_add_handler(MYWM_ATTACH_PROCESS, onMyAttachProcess);
+	}
+
+	void applySettings() {
+		auto viewType = settings.get_value_or<ULONGLONG>(L"ViewType", 1);
+		switch (viewType) {
+		case 1:
+			dispmode = 0; break;
+		case 2:
+			dispmode = 1; break;
+		default:
+			settings.delete_value(L"ViewType");
+		}
+
+		set_topmost(settings.get_value_or<DWORD>(L"TopMost", 0));
+		autoscroll = settings.get_value_or<DWORD>(L"AutoScroll", 1);
+		FailClosed = settings.get_value_or<DWORD>(L"FailClosed", 1);
+		DoNotAskAgainForUserWantsToNewInstance =
+			settings.get_value_or<DWORD>(L"DoNotAskAgainForUserWantsToNewInstance", 0);
+
+		interference.pscreate = settings.get_value_or<DWORD>(L"Interference::pscreate", 0);
+		interference.psexit = settings.get_value_or<DWORD>(L"Interference::psexit", 0);
+	}
+
+	void saveSettings() {
+		settings.set(L"ViewType", RegistryValue(ULONGLONG(dispmode == 0 ? 1 : 2), REG_QWORD));
+		settings.set(L"TopMost", RegistryValue((get_extended_style() & WS_EX_TOPMOST) ? 1ul : 0ul, REG_DWORD));
+		settings.set(L"AutoScroll", RegistryValue(autoscroll ? 1ul : 0ul, REG_DWORD));
+		settings.set(L"FailClosed", RegistryValue(FailClosed ? 1ul : 0ul, REG_DWORD));
+		settings.set(L"DoNotAskAgainForUserWantsToNewInstance",
+			RegistryValue(DoNotAskAgainForUserWantsToNewInstance ? 1ul : 0ul, REG_DWORD));
+		settings.set(L"Interference::pscreate", RegistryValue(interference.pscreate ? 1ul : 0ul, REG_DWORD));
+		settings.set(L"Interference::psexit", RegistryValue(interference.psexit ? 1ul : 0ul, REG_DWORD));
 	}
 
 	void insertWork(const workdata& data) {
@@ -802,7 +864,7 @@ protected:
 			dialog::TaskDialog dlg;
 			dlg.owner(hwnd).title(text()).instruction(text()).content(std::format(L"{} {}",
 				DoesUserUsesChinese() ? L"版本" : L"Version",
-				L"1.3.0"
+				L"1.4.0"
 			)).icon(dialog::TaskDialog::Icon::Information).closable(true).add_button({
 				.id = 0x101,.text = DoesUserUsesChinese() ? L"打开项目主页" : L"Open Project Homepage"
 			}).add_button({
@@ -839,19 +901,16 @@ protected:
 			saveData(ev.wParam == ID_32784 ? true : false);
 			break;
 		case ID_32785:
-			dispmode = 0;
-			updateInfo();
-			updateMenuCheck();
-			doLayout();
-			break;
 		case ID_32786:
-			dispmode = 1;
+			dispmode = (ev.wParam == ID_32785) ? 0 : 1;
+			saveSettings();
 			updateInfo();
 			updateMenuCheck();
 			doLayout();
 			break;
 		case ID_32790:
 			autoscroll = !autoscroll;
+			saveSettings();
 			updateMenuCheck();
 			break;
 		case ID_32791:
@@ -859,6 +918,7 @@ protected:
 			break;
 		case ID_32792:
 			set_topmost(!(get_extended_style() & WS_EX_TOPMOST));
+			saveSettings();
 			updateMenuCheck();
 			break;
 		case ID_32794:
@@ -936,8 +996,7 @@ protected:
 					break;
 				}
 			}
-			if (IDOK != confirm()) break;
-			else {
+			{
 				bool isAll = (ev.wParam == ID_32776 || ev.wParam == ID_32779 || ev.wParam == ID_32789);
 				std::vector<DWORD> opobj;
 				if (isAll) {
@@ -952,6 +1011,7 @@ protected:
 					}
 					catch (...) {}
 				}
+				if (IDOK != confirm()) break;
 				if (ev.wParam == ID_32788 || ev.wParam == ID_32789) {
 					size_t fail = 0, skip = 0, size = 0;
 					std::vector<psinfo> result;
@@ -1027,14 +1087,17 @@ protected:
 			break;
 		case ID_32816:
 			interference.pscreate = !interference.pscreate;
+			saveSettings();
 			updateMenuCheck();
 			break;
 		case ID_32817:
 			interference.psexit = !interference.psexit;
+			saveSettings();
 			updateMenuCheck();
 			break;
 		case ID_32818:
 			FailClosed = !FailClosed;
+			saveSettings();
 			updateMenuCheck();
 			break;
 		case ID_32826:
@@ -1085,13 +1148,16 @@ protected:
 	}
 
 	bool newInstanceConfirm(std::wstring c) {
-		if (DoNotAskAgainForUserWantsToQuit) return true;
+		if (DoNotAskAgainForUserWantsToNewInstance) return true;
 		dialog::TaskDialog dlg;
 		dlg.owner(hwnd).content(c).title(text()).icon(dialog::TaskDialog::Icon::Question)
 			.common_buttons(TDCBF_YES_BUTTON | TDCBF_NO_BUTTON).closable()
 			.checkbox_text(DoesUserUsesChinese() ? L"不再询问(&A)" : L"Do not &ask again").show();
 		if (dlg.nButton() != IDYES) return false;
-		if (dlg.checked()) DoNotAskAgainForUserWantsToQuit = true;
+		if (dlg.checked()) {
+			DoNotAskAgainForUserWantsToNewInstance = true;
+			saveSettings();
+		}
 		return true;
 	}
 
@@ -1471,6 +1537,7 @@ static int AppMain(AppMainWrapperType data) {
 	app.set_main_window();
 	app.center();
 	app.show();
+	app.focus();
 	return app.run();
 }
 

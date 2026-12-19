@@ -170,6 +170,7 @@
     </Manifest>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClInclude Include="appid.h" />
     <ClInclude Include="dbghlp.hpp" />
     <ClInclude Include="framework.h" />
     <ClInclude Include="hacked.hpp" />
