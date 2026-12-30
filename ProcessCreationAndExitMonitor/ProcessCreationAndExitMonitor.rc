@@ -31,8 +31,8 @@ LANGUAGE LANG_NEUTRAL, SUBLANG_DEFAULT
 //
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,4,0,0
- PRODUCTVERSION 1,4,0,0
+ FILEVERSION 1,5,0,0
+ PRODUCTVERSION 1,5,0,0
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x1L
@@ -49,12 +49,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "ProcessCreationAndExitMonitor"
             VALUE "FileDescription", "ProcessCreationAndExitMonitor"
-            VALUE "FileVersion", "1.4.0.0"
+            VALUE "FileVersion", "1.5.0.0"
             VALUE "InternalName", "ProcessCreationAndExitMonitor.exe"
             VALUE "LegalCopyright", "Copyright (C) 2026"
             VALUE "OriginalFilename", "ProcessCreationAndExitMonitor.exe"
             VALUE "ProductName", "ProcessCreationAndExitMonitor"
-            VALUE "ProductVersion", "1.4.0.0"
+            VALUE "ProductVersion", "1.5.0.0"
         END
     END
     BLOCK "VarFileInfo"
@@ -195,42 +195,6 @@ BEGIN
     "?",            IDM_ABOUT,              ASCII,  ALT, NOINVERT
     "W",            ID_32823,               VIRTKEY, SHIFT, CONTROL, NOINVERT
 END
-
-
-/////////////////////////////////////////////////////////////////////////////
-//
-// Dialog
-//
-
-IDD_ABOUTBOX DIALOGEX 0, 0, 170, 62
-STYLE DS_SETFONT | DS_MODALFRAME | DS_FIXEDSYS | WS_POPUP | WS_CAPTION | WS_SYSMENU
-CAPTION "关于 ProcessCreationAndExitMonitor"
-FONT 9, "MS Shell Dlg", 0, 0, 0x1
-BEGIN
-    ICON            IDI_PROCESSCREATIONANDEXITMONITOR,IDC_STATIC,14,14,21,20
-    LTEXT           "ProcessCreationAndExitMonitor, 版本 1.0",IDC_STATIC,42,14,114,8,SS_NOPREFIX
-    LTEXT           "版权所有(c) 2026",IDC_STATIC,42,26,114,8
-    DEFPUSHBUTTON   "确定",IDOK,113,41,50,14,WS_GROUP
-END
-
-
-/////////////////////////////////////////////////////////////////////////////
-//
-// DESIGNINFO
-//
-
-#ifdef APSTUDIO_INVOKED
-GUIDELINES DESIGNINFO
-BEGIN
-    IDD_ABOUTBOX, DIALOG
-    BEGIN
-        LEFTMARGIN, 7
-        RIGHTMARGIN, 163
-        TOPMARGIN, 7
-        BOTTOMMARGIN, 55
-    END
-END
-#endif    // APSTUDIO_INVOKED
 
 
 #ifdef APSTUDIO_INVOKED

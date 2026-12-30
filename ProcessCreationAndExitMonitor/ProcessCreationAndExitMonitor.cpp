@@ -65,6 +65,51 @@ static bool LoadResToString(
 	return true;
 }
 
+struct AppVersion {
+	bool created{};
+	WORD major{}, minor{}, build{}, revision{};
+};
+#pragma comment(lib, "Version.lib")
+
+static AppVersion GetSelfVersion() {
+	auto path = ([]() -> std::wstring {
+		auto buffer = std::make_unique<WCHAR[]>(32768);
+		const DWORD length = GetModuleFileNameW(NULL, buffer.get(), 32768);
+		if (length == 0 || length >= MAX_PATH) {
+			return L".";
+		}
+		std::wstring path(buffer.get(), length);
+		return path;
+	})();
+
+	DWORD dummy = 0;
+	DWORD size = ::GetFileVersionInfoSizeW(path.c_str(), &dummy);
+	if (size == 0) return AppVersion{ .created = true };
+
+	std::vector<BYTE> data(size);
+	if (!::GetFileVersionInfoW(path.c_str(), 0, size, data.data()))
+		throw std::runtime_error("GetFileVersionInfoW failed");
+
+	AppVersion v;
+	v.created = true;
+
+	VS_FIXEDFILEINFO* ffi = nullptr; UINT ffiLen = 0;
+	if (::VerQueryValueW(data.data(), L"\\", reinterpret_cast<LPVOID*>(&ffi), &ffiLen)
+		&& ffiLen >= sizeof(VS_FIXEDFILEINFO))
+	{
+		v.major = HIWORD(ffi->dwFileVersionMS);
+		v.minor = LOWORD(ffi->dwFileVersionMS);
+		v.build = HIWORD(ffi->dwFileVersionLS);
+		v.revision = LOWORD(ffi->dwFileVersionLS);
+	}
+	return v;
+}
+
+static std::wstring GetSelfVersionStr() {
+	auto data = GetSelfVersion();
+	return std::format(L"{}.{}.{}.{}", data.major, data.minor, data.build, data.revision);
+}
+
 static void showMsgAsync(HWND hwnd2, std::wstring text, std::wstring title, UINT flags) {
 	struct metablock {
 		HWND hwnd;
@@ -128,6 +173,7 @@ constexpr UINT MYWM_FULLUPDATE = WM_USER + 0x200 + 0x1;
 constexpr UINT MYWM_INFOUPDATE = WM_USER + 0x200 + 0x2;
 constexpr UINT MYWM_CREATE_PROCESS = WM_USER + 0x200 + 0x3;
 constexpr UINT MYWM_ATTACH_PROCESS = WM_USER + 0x200 + 0x4;
+constexpr UINT MYWM_LOAD_PRELOAD_FILES = WM_USER + 0x200 + 0x5;
 
 
 static std::array<HANDLE, 64> appInstances;
@@ -239,6 +285,10 @@ public:
 		placeholder_panel.focus();
 	}
 
+	void setPreloadFiles(std::vector<std::wstring> value) {
+		preloadFiles = std::move(value);
+	}
+
 protected:
 	size_t m_mySlot = 0;
 
@@ -250,6 +300,7 @@ protected:
 	};
 	std::vector<psinfo> items;
 	std::mutex itemsLock;
+	std::vector<std::wstring> preloadFiles;
 	
 	EventObject stopEvent;
 	EventObject workEvent;
@@ -750,6 +801,7 @@ protected:
 		WINDOW_add_handler(MYWM_INFOUPDATE, [this](EventData&) { updateInfo(); });
 		WINDOW_add_handler(MYWM_CREATE_PROCESS, onMyCreateProcess);
 		WINDOW_add_handler(MYWM_ATTACH_PROCESS, onMyAttachProcess);
+		WINDOW_add_handler(MYWM_LOAD_PRELOAD_FILES, onLoadPreloadFiles);
 	}
 
 	void applySettings() {
@@ -864,7 +916,7 @@ protected:
 			dialog::TaskDialog dlg;
 			dlg.owner(hwnd).title(text()).instruction(text()).content(std::format(L"{} {}",
 				DoesUserUsesChinese() ? L"版本" : L"Version",
-				L"1.4.0"
+				GetSelfVersionStr()
 			)).icon(dialog::TaskDialog::Icon::Information).closable(true).add_button({
 				.id = 0x101,.text = DoesUserUsesChinese() ? L"打开项目主页" : L"Open Project Homepage"
 			}).add_button({
@@ -1300,7 +1352,7 @@ protected:
 				std::optional<std::wstring> value = link == L"app" ?
 					dialog::prompt(dlg.get_window_handle(), L"Please enter target application", app) : 
 					GetUserOpenFileName(dlg.get_window_handle());
-				if (value.has_value() && !value.value().empty()) {
+				if (value.has_value() && (link == L"app" ? true : !value.value().empty())) {
 					app = value.value();
 					if (dir.empty()) try { dir = std::filesystem::path(app).parent_path().wstring(); } catch (...) {}
 					updateContent();
@@ -1413,6 +1465,14 @@ protected:
 		work.content.ProcessId = pid;
 		insertWork(work);
 		doLayout();
+	}
+
+	void onLoadPreloadFiles(EventData& ev) {
+		ev.preventDefault();
+		for (auto& i : preloadFiles) {
+			normalLaunch(i);
+		}
+		preloadFiles.clear();
 	}
 
 	void onCopySelectedEvents(EventData& ev) {
@@ -1537,6 +1597,10 @@ static int AppMain(AppMainWrapperType data) {
 	app.set_main_window();
 	app.center();
 	app.show();
+	if (data.files.has_value()) {
+		app.setPreloadFiles(data.files.value());
+		app.post(MYWM_LOAD_PRELOAD_FILES);
+	}
 	app.focus();
 	return app.run();
 }
@@ -1562,7 +1626,7 @@ static unsigned __stdcall AppMainWrapper(void* data) {
 /// Create new application instance. 
 /// </summary>
 /// <returns>Returns the slot identifier if success, returns 0 if fail.</returns>
-static size_t NewApp() {
+static size_t NewApp(std::optional<std::vector<std::wstring>> files = std::nullopt) {
 	// find a valid slot
 	std::unique_lock gg(appInstancesLock);
 	size_t n = 0;
@@ -1573,7 +1637,7 @@ static size_t NewApp() {
 		}
 		AppMainWrapperType* data = new AppMainWrapperType;
 		data->slotId = n;
-		data->files = std::nullopt;
+		data->files = files;
 		HANDLE hThread = (HANDLE)_beginthreadex(0, 0, AppMainWrapper, data, 0, 0);
 		if (!hThread) {
 			delete data;
@@ -1585,6 +1649,21 @@ static size_t NewApp() {
 	return 0;
 }
 
+static void Client_OutputString(std::wstring text, std::wstring dialog_title) {
+	bool hasStdOutput = GetStdHandle(STD_OUTPUT_HANDLE) != NULL;
+	if (hasStdOutput) {
+		std::string mb = w32oop::util::str::converts::wstr_str(text, GetConsoleOutputCP());
+		fwrite(mb.data(), sizeof(std::string::value_type), mb.size(), stdout);
+		fflush(stdout);
+	}
+	else {
+		w32oop::util::str::operations::replace(text, L"\t", L"");
+		dialog::TaskDialog().instance(GetModuleHandleW(NULL)).content(text).title(dialog_title)
+			.icon(MAKEINTRESOURCEW(IDI_PROCESSCREATIONANDEXITMONITOR))
+			.common_buttons(TDCBF_CLOSE_BUTTON).closable().size_to_content().show();
+	}
+}
+
 int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
 					 _In_opt_ HINSTANCE hPrevInstance,
 					 _In_ LPWSTR    lpCmdLine,
@@ -1592,14 +1671,49 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
 {
 	UNREFERENCED_PARAMETER(hInstance);
 	UNREFERENCED_PARAMETER(hPrevInstance);
+	UNREFERENCED_PARAMETER(lpCmdLine);
 	UNREFERENCED_PARAMETER(nCmdShow);
 
-	using namespace std;
-	if (lpCmdLine == L"/wait"s) {
-		w32ProcessHandle hParent = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-			FALSE, GetParentIdentifier(GetCurrentProcessId()));
-		if (hParent.is_valid()) {
-			WaitForSingleObject(hParent, INFINITE);
+	int argc = 0;
+	WCHAR** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+	if (!argv) return GetLastError();
+	if (argc > 1) {
+		std::wstring action = argv[1];
+		if (action == L"/?" || action == L"-h" || action == L"--help" || action == L"-?") {
+			std::wstring helpText = L"Usage:\n"
+				"\t%0 \n"
+				"\t%0 /wait\n"
+				"\t%0 <-h|--help>\n"
+				"\t%0 <-V|--version>\n"
+				"\t%0 <target_application...>\n"
+				;
+			{
+				auto app = std::make_unique<WCHAR[]>(32770);
+				app[0] = L'"';
+				if (size_t len = GetModuleFileNameW(NULL, app.get() + 1, 32768)) {
+					app[1 + len] = L'"';
+					app[1 + len + 1] = L'\0';
+				}
+				else {
+					app[0] = L'%';
+					app[1] = L'0';
+					app[2] = L'\0';
+				}
+				w32oop::util::str::operations::replace(helpText, L"%0", app.get());
+			}
+			Client_OutputString(helpText, L"Help Document");
+			return 1;
+		}
+		if (action == L"-V" || action == L"--version") {
+			Client_OutputString(GetSelfVersionStr(), L"Version");
+			return 0;
+		}
+		if (action == L"/wait") {
+			w32ProcessHandle hParent = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+				FALSE, GetParentIdentifier(GetCurrentProcessId()));
+			if (hParent.is_valid()) {
+				WaitForSingleObject(hParent, INFINITE);
+			}
 		}
 	}
 
@@ -1620,7 +1734,15 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
 	appInstances[0] = CreateEventW(NULL, FALSE, FALSE, NULL);
 	if (!appInstances[0]) return GetLastError();
 
-	NewApp();
+	std::optional<std::vector<std::wstring>> startupFiles = std::nullopt;
+	if (argc > 1) {
+		decltype(startupFiles)::value_type value{};
+		for (int i = 1; i < argc; ++i) {
+			if (GetFileAttributesW(argv[i]) != INVALID_FILE_ATTRIBUTES) value.push_back(argv[i]);
+		}
+		if (!value.empty()) startupFiles = value;
+	}
+	NewApp(startupFiles);
 
 	// Main loop
 	while (true) {
